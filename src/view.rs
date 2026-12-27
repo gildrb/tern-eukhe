@@ -1,60 +1,43 @@
 use serde_json::{json, Value};
 use tern_sdk::ui::{
-    self, AgentStatus, Align, Anchor, BadgeSpec, ChecklistItem, ChecklistMode,
-    ElapsedFormat, Gap, ItemStatus, MeterStyle, Node, OverlaySize, Phase as ChecklistPhase,
+    self, AgentStatus, Align, Anchor, ButtonVariant, ChecklistItem, ChecklistMode, ElapsedFormat,
+    Gap, IconAction, ItemStatus, MeterStyle, Node, OverlaySize, Phase as ChecklistPhase,
     RuleVariant, Span, SpinnerStyle, Status, TargetKind, Text, Tone, ToolFrame, ToolPreview, View,
 };
+use tern_sdk::{wire::kind, Capabilities};
 
 use crate::autocomplete::{CompletionKind, COMMANDS};
-use crate::mobile::{self, ComposerLayout, FeatureSet};
+use crate::mobile;
 use crate::model::{
     provider_label, thinking_label, App, Attachment, Block, Entry, ModelChoice, ModelPickerState,
     Msg, Overlay, Tool, ToolPhase,
 };
-use crate::protocol::ToolDetails;
+use crate::protocol::{DiffFile, ToolDetails};
 
 pub const EDITOR_ID: &str = "dock.composer.editor.line.input";
 
-pub fn build_view(app: &App) -> View<Msg> {
-    build_view_at(
-        app,
-        &FeatureSet::default(),
-        mobile::Phase::Running,
-        now_ms(),
-    )
-}
-
 pub fn build_view_at(
     app: &App,
-    features: &FeatureSet,
+    caps: &Capabilities,
     phase: mobile::Phase,
     now_ms: u64,
 ) -> View<Msg> {
-    let layout = mobile::layout_policy(features, phase);
     let main: Vec<Node<Msg>> = if app.entries.is_empty() && !app.streaming {
         vec![welcome()]
     } else {
-        transcript_nodes(app, now_ms)
+        transcript_nodes(app, caps, now_ms)
     };
-    let dock: Vec<Node<Msg>> = dock_nodes(app, phase, &layout, now_ms);
+    let dock = dock_nodes(app, caps, phase, now_ms);
     let layer: Option<Node<Msg>> = app
         .overlay
         .as_ref()
-        .map(|overlay| overlay_node(app, overlay))
+        .map(|overlay| overlay_node(app, overlay, caps, now_ms))
         .or_else(|| completion_overlay(app));
     let mut view = View::new().main(main).dock(dock);
     if let Some(layer) = layer {
-        view = view.layer(vec![layer]);
+        view = view.layer([layer]);
     }
     view
-}
-
-fn now_ms() -> u64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 fn welcome() -> Node<Msg> {
@@ -71,16 +54,16 @@ fn welcome() -> Node<Msg> {
         .into()
 }
 
-fn transcript_nodes(app: &App, now_ms: u64) -> Vec<Node<Msg>> {
+fn transcript_nodes(app: &App, caps: &Capabilities, now_ms: u64) -> Vec<Node<Msg>> {
     let entries = &app.entries;
-    let mut nodes = Vec::new();
+    let mut nodes = Vec::with_capacity(entries.len());
     let mut index = 0;
     while index < entries.len() {
         match &entries[index] {
             Entry::User(text) => nodes.push(user_node(index, text)),
             Entry::Notice(text) => nodes.push(note_node(index, text, Tone::Muted)),
             Entry::Tool(tool) => {
-                nodes.push(tool_node(tool, app.tool_collapsed(tool), now_ms));
+                nodes.push(tool_node(tool, app.tool_collapsed(tool), caps, now_ms));
             }
             Entry::Assistant {
                 blocks,
@@ -90,25 +73,33 @@ fn transcript_nodes(app: &App, now_ms: u64) -> Vec<Node<Msg>> {
                 started_at_ms,
                 settled_at_ms,
             } => {
+                let live = if *streaming {
+                    blocks.iter().rposition(|block| match block {
+                        Block::Thinking(text) | Block::Text(text) => !text.trim().is_empty(),
+                    })
+                } else {
+                    None
+                };
                 if let Some(thought) = thought_reply_node(
                     index,
                     blocks,
-                    *streaming,
+                    live,
                     *started_at_ms,
                     *settled_at_ms,
+                    caps,
                     now_ms,
                 ) {
                     nodes.push(thought);
                 }
                 let mut next = index + 1;
                 while let Some(Entry::Tool(tool)) = entries.get(next) {
-                    nodes.push(tool_node(tool, app.tool_collapsed(tool), now_ms));
+                    nodes.push(tool_node(tool, app.tool_collapsed(tool), caps, now_ms));
                     next += 1;
                 }
                 if let Some(reply) = reply_node(
                     index,
                     blocks,
-                    *streaming,
+                    live.filter(|_| !caps.reduce_motion),
                     error.as_deref(),
                     *aborted,
                     *started_at_ms,
@@ -130,47 +121,45 @@ fn user_node(index: usize, text: &str) -> Node<Msg> {
         .role("omp.user")
         .tone(Tone::User)
         .prop("chatPart", "prompt")
-        .child(ui::md(text.to_string()))
+        .child(markdown(text, false))
         .into()
+}
+
+fn markdown(text: &str, streaming: bool) -> ui::Md<Msg> {
+    ui::Md::from(ui::node(kind::MD).prop("text", text)).stream(streaming)
 }
 
 fn thought_reply_node(
     index: usize,
     blocks: &[Block],
-    streaming: bool,
+    live: Option<usize>,
     started_at_ms: Option<u64>,
     settled_at_ms: Option<u64>,
+    caps: &Capabilities,
     now_ms: u64,
 ) -> Option<Node<Msg>> {
-    let thoughts: Vec<&str> = blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Thinking(text) if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    if thoughts.is_empty() {
-        return None;
-    }
-    let total = match (started_at_ms, settled_at_ms) {
-        (Some(start), Some(end)) => Some(end.saturating_sub(start)),
-        _ => None,
-    };
-    let sections: Vec<Node<Msg>> = thoughts
+    let total = started_at_ms
+        .zip(settled_at_ms)
+        .map(|(start, end)| end.saturating_sub(start));
+    let mut thoughts = blocks
         .iter()
         .enumerate()
-        .map(|(i, text)| {
-            let live = streaming && i + 1 == thoughts.len();
-            let took = if live {
-                None
-            } else if i == 0 {
-                total
-            } else {
-                Some(0)
-            };
-            thinking_section(text, live, took, started_at_ms, now_ms)
+        .filter_map(|(i, block)| match block {
+            Block::Thinking(text) if !text.trim().is_empty() => Some((i, text)),
+            Block::Thinking(_) | Block::Text(_) => None,
         })
-        .collect();
+        .peekable();
+    thoughts.peek()?;
+    let sections = thoughts.enumerate().map(|(ordinal, (i, text))| {
+        thinking_section(
+            text,
+            live == Some(i),
+            total.filter(|_| ordinal == 0),
+            started_at_ms,
+            caps,
+            now_ms,
+        )
+    });
     let mut node = ui::col()
         .key(format!("thought-{index}"))
         .role("omp.assistant")
@@ -188,38 +177,36 @@ fn thought_reply_node(
 fn reply_node(
     index: usize,
     blocks: &[Block],
-    streaming: bool,
+    live: Option<usize>,
     error: Option<&str>,
     aborted: bool,
     started_at_ms: Option<u64>,
 ) -> Option<Node<Msg>> {
-    let texts: Vec<&str> = blocks
-        .iter()
-        .filter_map(|block| match block {
-            Block::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    if texts.is_empty() && error.is_none() {
-        return None;
+    let mut children: Vec<Node<Msg>> = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if let Block::Text(text) = block {
+            if !text.trim().is_empty() {
+                children.push(markdown(text, live == Some(i)).into());
+            }
+        }
     }
-    let last = texts.len().saturating_sub(1);
-    let mut children: Vec<Node<Msg>> = texts
-        .iter()
-        .enumerate()
-        .map(|(i, text)| {
-            ui::md((*text).to_string())
-                .stream(streaming && i == last)
-                .into()
-        })
-        .collect();
+    if children.is_empty() && error.is_none() {
+        if !aborted {
+            return None;
+        }
+        children.push(ui::text("Interrupted").tone(Tone::Muted).into());
+    }
     if let Some(error) = error {
         children.push(
             ui::card()
                 .role("omp.error")
                 .tone(Tone::Error)
-                .head("Request failed")
-                .child(ui::code(error.to_string()))
+                .head(if aborted {
+                    "Interrupted"
+                } else {
+                    "Request failed"
+                })
+                .child(code(error))
                 .into(),
         );
     }
@@ -240,23 +227,15 @@ fn thinking_section(
     live: bool,
     took: Option<u64>,
     started_at_ms: Option<u64>,
+    caps: &Capabilities,
     now_ms: u64,
 ) -> Node<Msg> {
     let head: Node<Msg> = if live {
-        let age = started_at_ms
-            .map(|start| now_ms.saturating_sub(start) as i64)
-            .unwrap_or(0);
-        ui::row()
-            .gap(Gap::Sm)
-            .align(Align::Center)
-            .child(
-                ui::spinner()
-                    .style(SpinnerStyle::Starburst)
-                    .tone(Tone::Accent),
-            )
-            .child(ui::text("Thinking…"))
-            .child(ui::elapsed().age(age))
-            .into()
+        let mut row = activity_row(caps).child(ui::text("Thinking…"));
+        if let Some(start) = started_at_ms.filter(|_| caps.has_kind(kind::ELAPSED)) {
+            row = row.child(ui::elapsed().age(age(now_ms, start)));
+        }
+        row.into()
     } else {
         ui::text("Thought").into()
     };
@@ -270,7 +249,7 @@ fn thinking_section(
         .collapsible(true)
         .collapsed(!live)
         .prop("chatPart", "thought")
-        .child(ui::md(text.to_string()).stream(live));
+        .child(markdown(text, live && !caps.reduce_motion));
     if live {
         node = node.prop("live", true);
     }
@@ -294,84 +273,64 @@ fn card_status(phase: ToolPhase) -> Status {
 enum BodyPreview {
     Lines(u32),
     None,
-    Children,
 }
 
-struct ToolHeadView {
+struct ToolHeadView<'a> {
     title: String,
     target: Option<String>,
     kind: TargetKind,
-    meta: Vec<String>,
-    badges: Vec<BadgeSpec>,
-    note: Option<String>,
+    meta: Option<String>,
     exit: Option<i64>,
     preview: BodyPreview,
-    command: Option<String>,
-    lang: Option<String>,
+    command: Option<&'a str>,
     inline: bool,
 }
 
-impl Default for ToolHeadView {
+impl Default for ToolHeadView<'_> {
     fn default() -> Self {
         Self {
             title: String::new(),
             target: None,
             kind: TargetKind::Text,
-            meta: Vec::new(),
-            badges: Vec::new(),
-            note: None,
+            meta: None,
             exit: None,
             preview: BodyPreview::Lines(10),
             command: None,
-            lang: None,
             inline: false,
         }
     }
 }
 
-fn call_intent(args: &Value) -> Option<String> {
+fn call_intent(args: &Value) -> Option<&str> {
     arg_string(args, &["i"])
-        .map(|intent| intent.trim().to_string())
+        .map(str::trim)
         .filter(|intent| !intent.is_empty())
 }
 
-fn shell_command(tool: &Tool) -> String {
-    match &tool.details {
-        ToolDetails::Bash(details) if !details.command.is_empty() => details.command.clone(),
-        _ => arg_string(&tool.args, &["command", "script"]).unwrap_or_default(),
-    }
-}
-
-fn tool_path(tool: &Tool) -> Option<String> {
+fn tool_path(tool: &Tool) -> Option<&str> {
     arg_string(&tool.args, &["path", "file_path"]).filter(|path| !path.is_empty())
 }
 
-fn tool_head(tool: &Tool) -> ToolHeadView {
+fn tool_head(tool: &Tool) -> ToolHeadView<'_> {
     match tool.name.as_str() {
-        "bash" | "exec" => {
-            let command = shell_command(tool);
-            let mut head = ToolHeadView {
-                title: "Bash".to_string(),
-                target: call_intent(&tool.args),
-                preview: BodyPreview::Children,
-                command: (!command.is_empty()).then_some(command),
-                lang: Some("bash".to_string()),
-                inline: true,
-                ..ToolHeadView::default()
-            };
-            if let ToolDetails::Bash(details) = &tool.details {
-                if details.cancelled {
-                    head.note = Some("cancelled".to_string());
-                }
-                head.exit = details.exit_code.filter(|code| *code != 0);
-            }
-            head
-        }
+        "bash" | "exec" => ToolHeadView {
+            title: "Bash".to_string(),
+            kind: TargetKind::Command,
+            command: tool.command(),
+            meta: matches!(&tool.details, ToolDetails::Bash(details) if details.truncated)
+                .then(|| "Output truncated".into()),
+            exit: match &tool.details {
+                ToolDetails::Bash(details) => details.exit_code.filter(|code| *code != 0),
+                _ => None,
+            },
+            inline: true,
+            ..ToolHeadView::default()
+        },
         "read" => path_head("Read", tool, BodyPreview::None, true),
         "write" => {
             let mut head = path_head("Write", tool, BodyPreview::Lines(8), false);
             if let Some(content) = arg_string(&tool.args, &["content"]) {
-                head.meta.push(format!("{} lines", content.lines().count()));
+                head.meta = Some(format!("{} lines", content.lines().count()));
             }
             head
         }
@@ -384,19 +343,9 @@ fn tool_head(tool: &Tool) -> ToolHeadView {
                         .map(|file| file.path.clone())
                         .filter(|path| !path.is_empty());
                 }
-                let mut added = 0usize;
-                let mut removed = 0usize;
-                for file in files {
-                    for line in file.diff.lines() {
-                        match line.as_bytes().first() {
-                            Some(b'+') if !line.starts_with("+++") => added += 1,
-                            Some(b'-') if !line.starts_with("---") => removed += 1,
-                            _ => {}
-                        }
-                    }
-                }
+                let (added, removed) = diff_counts(files);
                 if added + removed > 0 {
-                    head.meta.push(format!("+{added} −{removed}"));
+                    head.meta = Some(format!("+{added} −{removed}"));
                 }
             }
             head
@@ -406,36 +355,58 @@ fn tool_head(tool: &Tool) -> ToolHeadView {
         "grep" | "search" => list_head("Grep", tool, TargetKind::Pattern, "matches"),
         "task" => ToolHeadView {
             title: "Task".to_string(),
-            target: Some(args_summary(&tool.args)),
+            target: args_summary(&tool.args),
             preview: BodyPreview::Lines(6),
             ..ToolHeadView::default()
         },
         "todo" => ToolHeadView {
             title: "Todo".to_string(),
-            target: Some(args_summary(&tool.args)),
+            target: args_summary(&tool.args),
             preview: BodyPreview::Lines(6),
             ..ToolHeadView::default()
         },
         name if name.starts_with("mcp") => ToolHeadView {
-            title: name.trim_start_matches("mcp__").replace("__", " · "),
-            target: Some(args_summary(&tool.args)),
+            title: name.trim_start_matches("mcp__").replace("__", " / "),
+            target: args_summary(&tool.args),
             preview: BodyPreview::Lines(4),
             inline: true,
             ..ToolHeadView::default()
         },
         _ => ToolHeadView {
             title: tool.name.clone(),
-            target: Some(args_summary(&tool.args)),
+            target: args_summary(&tool.args),
             preview: BodyPreview::Lines(10),
             ..ToolHeadView::default()
         },
     }
 }
 
-fn path_head(title: &str, tool: &Tool, preview: BodyPreview, inline: bool) -> ToolHeadView {
+fn diff_counts(files: &[DiffFile]) -> (usize, usize) {
+    let (mut added, mut removed) = (0, 0);
+    for file in files {
+        let mut in_hunk = false;
+        for line in file.diff.lines() {
+            match line.as_bytes().first() {
+                Some(b'@') if line.starts_with("@@ ") => in_hunk = true,
+                Some(b'd') if line.starts_with("diff ") => in_hunk = false,
+                Some(b'+') if in_hunk || !line.starts_with("+++ ") => added += 1,
+                Some(b'-') if in_hunk || !line.starts_with("--- ") => removed += 1,
+                _ => {}
+            }
+        }
+    }
+    (added, removed)
+}
+
+fn path_head<'a>(
+    title: &str,
+    tool: &'a Tool,
+    preview: BodyPreview,
+    inline: bool,
+) -> ToolHeadView<'a> {
     ToolHeadView {
         title: title.to_string(),
-        target: tool_path(tool),
+        target: tool_path(tool).map(str::to_owned),
         kind: TargetKind::Path,
         preview,
         inline,
@@ -443,33 +414,38 @@ fn path_head(title: &str, tool: &Tool, preview: BodyPreview, inline: bool) -> To
     }
 }
 
-fn list_head(title: &str, tool: &Tool, kind: TargetKind, what: &str) -> ToolHeadView {
+fn list_head<'a>(title: &str, tool: &'a Tool, kind: TargetKind, what: &str) -> ToolHeadView<'a> {
     let mut head = ToolHeadView {
         title: title.to_string(),
         target: arg_string(&tool.args, &["pattern", "query", "path"])
-            .filter(|target| !target.is_empty()),
+            .filter(|target| !target.is_empty())
+            .map(str::to_owned),
         kind,
         preview: BodyPreview::Lines(12),
         inline: true,
         ..ToolHeadView::default()
     };
-    let count = tool.output.lines().filter(|line| !line.is_empty()).count();
-    if count > 0 {
-        head.meta.push(format!("{count} {what}"));
+    let count = tool
+        .output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if count > 0 && tool.phase == ToolPhase::Done {
+        head.meta = Some(format!("{count} {what}"));
     }
     head
 }
 
-fn arg_string(args: &Value, keys: &[&str]) -> Option<String> {
+fn arg_string<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter()
         .find_map(|key| args.get(*key).and_then(Value::as_str))
-        .map(str::to_string)
 }
 
-fn args_summary(args: &Value) -> String {
+fn args_summary(args: &Value) -> Option<String> {
     let direct = arg_string(
         args,
         &[
+            "i",
             "command",
             "path",
             "file_path",
@@ -477,21 +453,59 @@ fn args_summary(args: &Value) -> String {
             "query",
             "description",
             "prompt",
+            "task",
         ],
     );
-    let raw = direct.unwrap_or_else(|| serde_json::to_string(args).unwrap_or_default());
-    raw.chars().take(160).collect::<String>().replace('\n', " ")
+    let raw = direct
+        .or_else(|| args.as_str())
+        .or_else(|| args.as_object()?.values().find_map(Value::as_str))?;
+    Some(
+        raw.chars()
+            .take(160)
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect(),
+    )
 }
 
-fn tool_node(tool: &Tool, collapsed: bool, now_ms: u64) -> Node<Msg> {
-    let phase = tool.tool_status();
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolTime {
+    Live(i64),
+    Finished(u64),
+}
+
+fn age(now: u64, start: u64) -> i64 {
+    now.saturating_sub(start).min(i64::MAX as u64) as i64
+}
+
+fn tool_time(tool: &Tool, phase: ToolPhase, now: u64) -> Option<ToolTime> {
+    let start = tool.started_at_ms?;
+    Some(match phase {
+        ToolPhase::Pending | ToolPhase::Running => ToolTime::Live(age(now, start)),
+        ToolPhase::Done | ToolPhase::Errored | ToolPhase::Cancelled => {
+            ToolTime::Finished(tool.ended_at_ms?.saturating_sub(start))
+        }
+    })
+}
+
+fn tool_node(tool: &Tool, collapsed: bool, caps: &Capabilities, now_ms: u64) -> Node<Msg> {
+    let phase = tool.phase;
     let head = tool_head(tool);
-    let body = tool_body(tool, &head, now_ms);
-    let note = head
-        .note
-        .or_else(|| (phase == ToolPhase::Cancelled).then(|| "cancelled".to_string()));
-    let mut node = ui::tool(tool.name.clone())
-        .key(tool.id.clone())
+    let time = tool_time(tool, phase, now_ms);
+    let body = tool_body(tool, caps);
+    if !caps.has_kind(kind::TOOL) {
+        let target = head.target.as_deref().or(head.command).unwrap_or_default();
+        return ui::card()
+            .key(&tool.id)
+            .role(format!("omp.tool.{}", tool.name))
+            .head(format!("{} {target}", head.title))
+            .status(card_status(phase))
+            .collapsible(!body.is_empty())
+            .collapsed(collapsed)
+            .children(body)
+            .into();
+    }
+    let mut node = ui::tool(&tool.name)
+        .key(&tool.id)
         .role(format!("omp.tool.{}", tool.name))
         .title(head.title)
         .target_kind(head.kind)
@@ -507,23 +521,16 @@ fn tool_node(tool: &Tool, collapsed: bool, now_ms: u64) -> Node<Msg> {
         node = node.target(target);
     }
     if let Some(command) = head.command {
-        node = node.prop("command", command);
-    }
-    if let Some(lang) = head.lang {
-        node = node.prop("lang", lang);
+        node = node.target(command);
     }
     if let Some(intent) = call_intent(&tool.args) {
         node = node.intent(intent);
     }
-    if !head.meta.is_empty() {
-        let meta: Vec<Text> = head.meta.into_iter().map(Text::from).collect();
-        node = node.meta(meta);
+    if let Some(meta) = head.meta {
+        node = node.meta(vec![Text::from(meta)]);
     }
-    if !head.badges.is_empty() {
-        node = node.badges(head.badges);
-    }
-    if let Some(note) = note {
-        node = node.note(note);
+    if phase == ToolPhase::Cancelled {
+        node = node.note("cancelled");
     }
     if let Some(exit) = head.exit {
         node = node.exit(exit);
@@ -534,85 +541,88 @@ fn tool_node(tool: &Tool, collapsed: bool, now_ms: u64) -> Node<Msg> {
     if !body.is_empty() {
         node = match head.preview {
             BodyPreview::Lines(lines) => node.preview(ToolPreview::Lines(lines)),
-            BodyPreview::None => node.prop("preview", "none"),
-            BodyPreview::Children => node.prop("preview", "children"),
+            BodyPreview::None => node,
         };
     }
     node = node.children(body);
-    match phase {
-        ToolPhase::Done | ToolPhase::Errored => {
-            if let (Some(start), Some(end)) = (tool.started_at_ms, tool.ended_at_ms) {
-                node = node.took(end.saturating_sub(start));
-            }
-        }
-        ToolPhase::Pending | ToolPhase::Running | ToolPhase::Cancelled => {
-            if let Some(start) = tool.started_at_ms {
-                node = node.age(now_ms.saturating_sub(start) as i64);
-            }
-        }
+    match time {
+        Some(ToolTime::Live(age)) => node.age(age),
+        Some(ToolTime::Finished(took)) => node.took(took),
+        None => node,
     }
-    node.into()
+    .into()
 }
 
-fn tool_body(tool: &Tool, head: &ToolHeadView, now_ms: u64) -> Vec<Node<Msg>> {
+fn code(source: &str) -> ui::Code<Msg> {
+    ui::Code::from(ui::node(kind::CODE).prop("text", source))
+}
+
+fn ansi(output: &str) -> ui::Ansi<Msg> {
+    ui::Ansi::from(ui::node(kind::ANSI).prop("text", output))
+}
+
+fn tool_body(tool: &Tool, caps: &Capabilities) -> Vec<Node<Msg>> {
+    let phase = tool.phase;
+    if phase == ToolPhase::Cancelled && !matches!(tool.name.as_str(), "bash" | "exec") {
+        return ansi_body(tool);
+    }
     match tool.name.as_str() {
-        "bash" | "exec" => bash_body(tool, head, now_ms),
-        "read" => {
-            let source = tool.output.clone();
-            if source.trim().is_empty() {
-                ansi_body(tool)
-            } else {
-                let mut code = ui::code(source).wrap(true);
-                if !is_pre_numbered(&tool.output) {
-                    code = code.numbers(true);
-                }
-                if let Some(path) = tool_path(tool) {
-                    code = code.path(path);
-                }
-                vec![code.into()]
+        "bash" | "exec" => {
+            let output = tool.display_output();
+            if output.is_empty() {
+                return Vec::new();
             }
+            vec![ansi(output).key("output").follow(true).into()]
         }
-        "write" => match arg_string(&tool.args, &["content"]).filter(|content| !content.is_empty())
-        {
-            Some(content) => {
-                let mut code = ui::code(content).numbers(true).wrap(true);
-                if let Some(path) = tool_path(tool) {
-                    code = code.path(path);
-                }
-                vec![code.into()]
+        "read" | "write" if phase != ToolPhase::Errored => {
+            let source = if tool.name == "read" {
+                tool.output.as_str()
+            } else {
+                arg_string(&tool.args, &["content"]).unwrap_or_default()
+            };
+            if source.is_empty() {
+                return ansi_body(tool);
             }
-            None => ansi_body(tool),
-        },
+            let mut source_node = code(source)
+                .wrap(true)
+                .numbers(tool.name == "write" || !is_pre_numbered(source));
+            if let Some(path) = tool_path(tool) {
+                source_node = source_node.path(path);
+            }
+            vec![source_node.into()]
+        }
         "edit" | "apply_patch" | "multi_edit" => match &tool.details {
-            ToolDetails::Diff { files } => files
+            ToolDetails::Diff { files } if files.iter().any(|file| !file.diff.is_empty()) => files
                 .iter()
                 .filter(|file| !file.diff.is_empty())
                 .map(|file| {
-                    let mut diff = ui::diff().text(file.diff.clone()).stream(tool.partial);
+                    if !caps.has_kind(kind::DIFF) {
+                        return code(&file.diff).lang("diff").into();
+                    }
+                    let mut diff = ui::diff()
+                        .prop("text", &file.diff)
+                        .stream(phase == ToolPhase::Running);
                     if !file.path.is_empty() {
-                        diff = diff.path(file.path.clone());
+                        diff = diff.path(&file.path);
                     }
                     diff.into()
                 })
                 .collect(),
             _ => ansi_body(tool),
         },
-        "glob" | "find" => file_list(tool),
-        "grep" | "search" => ansi_body(tool),
-        "task" => vec![agent_node(tool)],
-        "todo" => todo_body(tool),
-        name if name.starts_with("mcp") => json_body(tool),
+        "glob" | "find" if phase != ToolPhase::Errored => file_list(tool),
+        "task" if caps.has_kind(kind::AGENT) => vec![agent_node(tool, phase)],
+        "todo" if caps.has_kind(kind::CHECKLIST) => todo_body(tool),
+        name if name.starts_with("mcp") => json_body(tool, caps),
         _ => ansi_body(tool),
     }
 }
 
 fn ansi_body(tool: &Tool) -> Vec<Node<Msg>> {
     if tool.output.is_empty() {
-        vec![ui::text(vec![Span::new("(no output)").style("muted")])
-            .prop("wrap", "word")
-            .into()]
+        Vec::new()
     } else {
-        vec![ui::ansi(tool.output.clone()).into()]
+        vec![ansi(&tool.output).into()]
     }
 }
 
@@ -622,11 +632,13 @@ fn is_pre_numbered(content: &str) -> bool {
         .map(str::trim_start)
         .find(|line| !line.is_empty() && !line.starts_with('['))
         .and_then(|line| line.split_once(':'))
-        .is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()))
+        .is_some_and(|(number, _)| {
+            !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
+        })
 }
 
 fn path_spans(path: &str) -> Vec<Span> {
-    match path.rfind('/') {
+    match path.rfind(['/', '\\']) {
         Some(cut) => vec![
             Span::new(&path[..=cut]).style("muted"),
             Span::new(&path[cut + 1..]).style("strong"),
@@ -636,12 +648,12 @@ fn path_spans(path: &str) -> Vec<Span> {
 }
 
 fn file_list(tool: &Tool) -> Vec<Node<Msg>> {
-    let lines: Vec<&str> = tool
+    let mut lines = tool
         .output
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .collect();
-    if lines.is_empty() {
+        .peekable();
+    if lines.peek().is_none() {
         return ansi_body(tool);
     }
     let mut list = ui::col()
@@ -649,7 +661,7 @@ fn file_list(tool: &Tool) -> Vec<Node<Msg>> {
         .role("omp.tool.files")
         .prop("gap", "none");
     for line in lines {
-        let icon = if line.ends_with('/') {
+        let icon = if line.ends_with(['/', '\\']) {
             "folder"
         } else {
             "file"
@@ -664,108 +676,8 @@ fn file_list(tool: &Tool) -> Vec<Node<Msg>> {
     vec![list.into()]
 }
 
-fn bash_body(tool: &Tool, head: &ToolHeadView, now_ms: u64) -> Vec<Node<Msg>> {
-    let mut boxed: Vec<Node<Msg>> = Vec::new();
-    if let Some(command) = head
-        .command
-        .as_deref()
-        .filter(|command| !command.trim().is_empty())
-    {
-        boxed.push(
-            ui::code(command.trim_end())
-                .key("input")
-                .role("omp.tool.bash.command")
-                .lang("bash")
-                .wrap(true)
-                .prop("preview", json!({ "lines": 6 }))
-                .into(),
-        );
-    }
-    if !tool.output.trim().is_empty() {
-        boxed.push(
-            ui::ansi(tool.output.clone())
-                .key("output")
-                .role("omp.tool.bash.output")
-                .follow(true)
-                .prop("preview", json!({ "lines": 10 }))
-                .into(),
-        );
-    }
-    let phase = tool.tool_status();
-    let exit_code = match &tool.details {
-        ToolDetails::Bash(details) => details.exit_code,
-        _ => None,
-    };
-    let (state, tone) = match phase {
-        ToolPhase::Pending | ToolPhase::Running => ("Running".to_string(), "pending"),
-        ToolPhase::Cancelled => ("Cancelled".to_string(), "muted"),
-        ToolPhase::Errored => ("Failed".to_string(), "error"),
-        ToolPhase::Done => match exit_code.filter(|code| *code != 0) {
-            Some(code) => (format!("exit {code}"), "error"),
-            None => ("Done".to_string(), "success"),
-        },
-    };
-    let mut foot: Vec<Node<Msg>> = vec![ui::text(state)
-        .key("state")
-        .role("omp.run.state")
-        .prop("tone", tone)
-        .into()];
-    match phase {
-        ToolPhase::Pending | ToolPhase::Running | ToolPhase::Cancelled => {
-            if let Some(start) = tool.started_at_ms {
-                foot.push(
-                    ui::elapsed()
-                        .key("time")
-                        .role("omp.run.time")
-                        .age(now_ms.saturating_sub(start) as i64)
-                        .format(ElapsedFormat::Short)
-                        .into(),
-                );
-            }
-        }
-        ToolPhase::Done | ToolPhase::Errored => {
-            if let (Some(start), Some(end)) = (tool.started_at_ms, tool.ended_at_ms) {
-                let took = end.saturating_sub(start);
-                foot.push(
-                    ui::elapsed()
-                        .key("time")
-                        .role("omp.run.time")
-                        .age(took as i64)
-                        .stopped(took)
-                        .format(ElapsedFormat::Short)
-                        .into(),
-                );
-            }
-        }
-    }
-    let truncated = matches!(&tool.details, ToolDetails::Bash(details) if details.truncated);
-    if truncated {
-        foot.push(
-            ui::text(vec![Span::new("output truncated").style("warning")])
-                .key("facts")
-                .role("omp.run.facts")
-                .prop("wrap", "word")
-                .into(),
-        );
-    }
-    boxed.push(
-        ui::row()
-            .key("foot")
-            .role("omp.run.foot")
-            .prop("gap", "sm")
-            .prop("align", "center")
-            .children(foot)
-            .into(),
-    );
-    let mut run_box = ui::col().key("run").role("omp.run").prop("gap", "none");
-    if matches!(phase, ToolPhase::Errored) {
-        run_box = run_box.prop("tone", "error");
-    }
-    vec![run_box.children(boxed).into()]
-}
-
-fn agent_node(tool: &Tool) -> Node<Msg> {
-    let status = match tool.tool_status() {
+fn agent_node(tool: &Tool, phase: ToolPhase) -> Node<Msg> {
+    let status = match phase {
         ToolPhase::Pending => AgentStatus::Pending,
         ToolPhase::Running => AgentStatus::Running,
         ToolPhase::Done => AgentStatus::Done,
@@ -773,17 +685,19 @@ fn agent_node(tool: &Tool) -> Node<Msg> {
         ToolPhase::Cancelled => AgentStatus::Aborted,
     };
     let task = arg_string(&tool.args, &["description", "prompt", "task"])
-        .or_else(|| tool.output.lines().next().map(str::to_string))
+        .or_else(|| tool.output.lines().next())
         .unwrap_or_default();
-    let name = arg_string(&tool.args, &["subagent_type", "agent"])
-        .unwrap_or_else(|| tool.name.trim_start_matches("mcp__").to_string());
-    ui::agent(name)
-        .key(tool.id.clone())
+    let name = arg_string(&tool.args, &["subagent_type", "agent"]).unwrap_or(&tool.name);
+    let mut agent = ui::agent(name)
+        .key(&tool.id)
         .status(status)
         .task(task)
-        .collapsible(true)
-        .collapsed(tool.tool_status() != ToolPhase::Running)
-        .into()
+        .collapsible(!tool.output.is_empty())
+        .collapsed(phase != ToolPhase::Running);
+    if !tool.output.is_empty() {
+        agent = agent.child(markdown(&tool.output, phase == ToolPhase::Running));
+    }
+    agent.into()
 }
 
 fn todo_body(tool: &Tool) -> Vec<Node<Msg>> {
@@ -806,18 +720,18 @@ fn todo_items(output: &str) -> Option<Vec<ChecklistItem>> {
     let Value::Array(items) = serde_json::from_str::<Value>(output.trim()).ok()? else {
         return None;
     };
-    let parsed: Vec<ChecklistItem> = items
-        .iter()
+    items
+        .into_iter()
         .enumerate()
-        .filter_map(|(index, item)| {
+        .map(|(index, item)| {
             let (text, status) = match item {
-                Value::String(text) => (text.clone(), None),
-                Value::Object(map) => {
-                    let text = map
-                        .get("content")
-                        .or_else(|| map.get("text"))?
-                        .as_str()?
-                        .to_string();
+                Value::String(text) => (text, None),
+                Value::Object(mut map) => {
+                    let Value::String(text) =
+                        map.remove("content").or_else(|| map.remove("text"))?
+                    else {
+                        return None;
+                    };
                     (
                         text,
                         map.get("status")
@@ -834,8 +748,7 @@ fn todo_items(output: &str) -> Option<Vec<ChecklistItem>> {
                 note: None,
             })
         })
-        .collect();
-    (parsed.len() == items.len()).then_some(parsed)
+        .collect()
 }
 
 fn todo_status(status: &str) -> Option<ItemStatus> {
@@ -848,49 +761,42 @@ fn todo_status(status: &str) -> Option<ItemStatus> {
     }
 }
 
-fn json_body(tool: &Tool) -> Vec<Node<Msg>> {
-    let value = match &tool.details {
-        ToolDetails::Other(value) if !value.is_null() => Some(value.clone()),
-        _ => serde_json::from_str(tool.output.trim()).ok(),
-    };
-    match value {
-        Some(value) => vec![ui::json(value).into()],
-        None => ansi_body(tool),
+fn json_body(tool: &Tool, caps: &Capabilities) -> Vec<Node<Msg>> {
+    if let ToolDetails::Other(value) = &tool.details {
+        if !value.is_null() {
+            return vec![if caps.has_kind(kind::JSON) {
+                ui::node(kind::JSON).prop("value", value)
+            } else {
+                ui::code(value.to_string()).lang("json").into()
+            }];
+        }
     }
+    if caps.has_kind(kind::JSON) {
+        if let Ok(value) = serde_json::from_str::<Value>(&tool.output) {
+            return vec![ui::json(value).into()];
+        }
+    }
+    ansi_body(tool)
 }
 
 fn note_node(index: usize, text: &str, tone: Tone) -> Node<Msg> {
     ui::rule()
         .key(format!("note-{index}"))
         .variant(RuleVariant::Note)
-        .label(text.to_string())
+        .label(text)
         .tone(tone)
         .prop("chatPart", "note")
         .into()
 }
 
-fn dock_nodes(
-    app: &App,
-    phase: mobile::Phase,
-    layout: &mobile::LayoutPolicy,
-    now_ms: u64,
-) -> Vec<Node<Msg>> {
-    let mut rows: Vec<Node<Msg>> = Vec::new();
+fn dock_nodes(app: &App, caps: &Capabilities, phase: mobile::Phase, now_ms: u64) -> Vec<Node<Msg>> {
+    let mut rows = Vec::with_capacity(3);
     if app.streaming {
-        let working = working_row(app, now_ms);
-        rows.push(match layout.composer {
-            ComposerLayout::Tray => ui::col()
-                .key("tray")
-                .role("omp.tray")
-                .prop("chatPart", "note")
-                .child(working)
-                .into(),
-            ComposerLayout::InlineWorkingRow => working,
-        });
+        rows.push(working_row(app, caps, now_ms));
     }
     if let Some(note) = app.note.as_deref().filter(|note| !note.is_empty()) {
         rows.push(
-            ui::text(note.to_string())
+            ui::text(note)
                 .key("note")
                 .tone(Tone::Muted)
                 .prop("chatPart", "notice")
@@ -900,49 +806,51 @@ fn dock_nodes(
     rows.push(
         ui::col()
             .key("composer")
-            .child(composer_column(app, phase))
+            .child(composer_column(app, caps, phase))
             .into(),
     );
     rows
 }
 
-fn working_row(app: &App, now_ms: u64) -> Node<Msg> {
-    let mut row = ui::row()
-        .key("working")
-        .role("omp.working")
-        .gap(Gap::Sm)
-        .align(Align::Center)
-        .prop("chatPart", "working")
-        .child(
-            ui::spinner()
-                .key("spinner")
-                .style(SpinnerStyle::Starburst)
-                .tone(Tone::Accent),
-        );
-    if let Some(start) = app.turn_started_at_ms {
-        row = row
-            .child(
-                ui::elapsed()
-                    .key("elapsed")
-                    .age(now_ms.saturating_sub(start) as i64),
-            )
-            .child(ui::text("·").key("sep").tone(Tone::Muted));
-    } else {
-        row = row.child(ui::text("·").key("sep").tone(Tone::Muted));
+fn activity_row(caps: &Capabilities) -> ui::Row<Msg> {
+    let row = ui::row().gap(Gap::Sm).align(Align::Center);
+    if caps.reduce_motion || !caps.has_kind(kind::SPINNER) {
+        return row;
     }
     row.child(
-        ui::shimmer(if app.queued == 0 {
-            "Working…".to_string()
-        } else {
-            format!("Working… ({} queued)", app.queued)
-        })
-        .key("label")
-        .role("omp.working.label"),
+        ui::spinner()
+            .key("spinner")
+            .style(SpinnerStyle::Starburst)
+            .tone(Tone::Accent),
     )
-    .into()
 }
 
-fn composer_column(app: &App, phase: mobile::Phase) -> Node<Msg> {
+fn working_row(app: &App, caps: &Capabilities, now_ms: u64) -> Node<Msg> {
+    let mut row = activity_row(caps)
+        .key("working")
+        .role("omp.working")
+        .prop("chatPart", "working");
+    if let Some(start) = app
+        .turn_started_at_ms
+        .filter(|_| caps.has_kind(kind::ELAPSED))
+    {
+        row = row.child(ui::elapsed().key("elapsed").age(age(now_ms, start)));
+    }
+    let label = if app.queued == 0 {
+        "Working…".to_string()
+    } else {
+        format!("Working… ({} queued)", app.queued)
+    };
+    let label: Node<Msg> = if caps.reduce_motion || !caps.has_kind(kind::SHIMMER) {
+        ui::text(label).into()
+    } else {
+        ui::shimmer(label).into()
+    };
+    row.child(label.key("label").role("omp.working.label"))
+        .into()
+}
+
+fn composer_column(app: &App, caps: &Capabilities, phase: mobile::Phase) -> Node<Msg> {
     let mut column = ui::col()
         .key("editor")
         .role("omp.editor")
@@ -951,10 +859,22 @@ fn composer_column(app: &App, phase: mobile::Phase) -> Node<Msg> {
         .prop("foldUnfocused", true)
         .gap(Gap::Sm);
     if app.context_window > 0 {
-        column = column.child(context_meter(app));
+        column = column.child(context_meter(app, caps));
     }
-    column = column.child(chips_row(app));
-    let props = mobile::editor_props(phase, app.draft.text().chars().count());
+    if app.pasting {
+        column = column.child(
+            activity_row(caps)
+                .key("paste")
+                .child(ui::text("Pasting…").tone(Tone::Muted)),
+        );
+    }
+    column = column.child(chips_row(app, caps));
+    let props = mobile::editor_props(
+        phase,
+        app.pasting || app.sending() || app.overlay.is_some(),
+        app.draft.text(),
+        !app.attachments.is_empty(),
+    );
     column = column.child(
         ui::row()
             .key("line")
@@ -965,80 +885,142 @@ fn composer_column(app: &App, phase: mobile::Phase) -> Node<Msg> {
             .child(
                 ui::editor()
                     .key("input")
-                    .text(app.draft.text().to_string())
+                    .prop("text", app.draft.text())
                     .cursor(app.draft.cursor_utf16())
                     .placeholder("Ask Eukhe, use / or @")
                     .typeahead(props.typeahead)
                     .sendable(props.sendable)
-                    .max_lines(18u32)
+                    .max_lines(if mobile::compact(caps) { 6u32 } else { 18u32 })
                     .grow(1.0)
                     .on_focus(Msg::Focus)
-                    .on_send(|_| Msg::Submit),
+                    .on_send(|text| Msg::Submit(text.to_owned())),
             ),
     );
-    column.child(composer_bar(app)).into()
+    column
+        .child(composer_bar(app, caps, props.can_submit))
+        .into()
 }
 
-fn chips_row(app: &App) -> Node<Msg> {
+fn chips_row(app: &App, caps: &Capabilities) -> Node<Msg> {
     let mut row = ui::row()
         .key("chips")
         .role("omp.composer.chips")
+        .align(Align::Center)
+        .gap(Gap::Sm)
+        .wrap(true)
         .prop("composerPart", "attachments");
     if app.attachments.is_empty() {
         return row.hidden(true).into();
     }
+    let mut image_number = 0;
     for (index, attachment) in app.attachments.iter().enumerate() {
-        row = row.child(chip_card(index, attachment));
+        let chip = match attachment {
+            Attachment::Image { image, blob } => {
+                image_number += 1;
+                let label = format!("Image #{image_number}  {}x{}", image.width, image.height);
+                let blob = blob.as_deref();
+                if let Some(id) = blob.filter(|_| caps.has_kind(kind::IMAGE)) {
+                    let (width, height) = mobile::thumbnail(image.width, image.height);
+                    let preview = ui::image()
+                        .blob(id)
+                        .w(width)
+                        .h(height)
+                        .alt(&label)
+                        .title(label);
+                    preview_row(preview.into(), index, app.sending(), caps)
+                } else {
+                    file_chip(label, image.mime, blob, index, app.sending(), caps)
+                }
+            }
+            Attachment::TextChip { text } => file_chip(
+                chip_caption(text),
+                "text/plain",
+                None,
+                index,
+                app.sending(),
+                caps,
+            )
+            .prop("kind", "paste"),
+        };
+        row = row.child(chip.key(format!("chip-{index}")).role("eukhe.attachment"));
     }
     row.into()
 }
 
-fn chip_card(index: usize, attachment: &Attachment) -> Node<Msg> {
-    let mut card = ui::card()
-        .key(format!("chip-{index}"))
-        .role("omp.composer.chip")
-        .title(format!("#{}", index + 1));
-    match attachment {
-        Attachment::Image {
-            data,
-            mime,
-            width,
-            height,
-            progress,
-            blob,
-        } => match blob {
-            Some(blob) if !data.is_empty() => {
-                let mut image = ui::image().blob(blob.clone()).alt(format!("{mime} image"));
-                if let Some(width) = width {
-                    image = image.w(f64::from(*width));
-                }
-                if let Some(height) = height {
-                    image = image.h(f64::from(*height));
-                }
-                card = card.child(image);
-            }
-            _ => {
-                card = card.child(ui::progress().value(progress.unwrap_or(0.0)));
-            }
-        },
-        Attachment::TextChip { text } => {
-            card = card
-                .prop("kind", "paste")
-                .child(ui::text(chip_caption(text)));
-        }
+fn file_chip(
+    label: String,
+    mime: &str,
+    blob: Option<&str>,
+    index: usize,
+    sending: bool,
+    caps: &Capabilities,
+) -> Node<Msg> {
+    if !caps.has_kind(kind::ATTACHMENT) {
+        return preview_row(
+            ui::text(label).prop("truncate", "end").into(),
+            index,
+            sending,
+            caps,
+        );
     }
-    card.into()
+    let mut chip = ui::attachment(label)
+        .mime(mime)
+        .prop("blob", blob)
+        .meta(mime)
+        .actions(vec![IconAction::new("copy-attachment")
+            .icon("copy")
+            .title("Copy attachment")])
+        .on_action("copy-attachment", Msg::CopyAttachment(index));
+    if !sending {
+        chip = chip
+            .removable(true)
+            .on_action("remove", Msg::RemoveAttachment(index));
+    }
+    chip.into()
+}
+
+fn preview_row(preview: Node<Msg>, index: usize, sending: bool, caps: &Capabilities) -> Node<Msg> {
+    let mut row = ui::row()
+        .align(Align::Center)
+        .gap(Gap::Xs)
+        .child(preview)
+        .child(
+            action_button(caps, "copy", "Copy", ButtonVariant::Quiet)
+                .on_click(Msg::CopyAttachment(index)),
+        );
+    if !sending {
+        row = row.child(
+            action_button(caps, "x", "Remove", ButtonVariant::Quiet)
+                .on_click(Msg::RemoveAttachment(index)),
+        );
+    }
+    row.into()
+}
+
+fn action_button(
+    caps: &Capabilities,
+    icon: &str,
+    label: &str,
+    variant: ButtonVariant,
+) -> Node<Msg> {
+    let button: Node<Msg> = if caps.has_kind(kind::BUTTON) {
+        ui::button("").icon(icon).variant(variant).into()
+    } else {
+        ui::text(label).into()
+    };
+    button.title(label).aria(label).shrink(0.0)
 }
 
 fn chip_caption(text: &str) -> String {
-    let chars = text.chars().count();
-    match text.lines().next().filter(|line| !line.is_empty()) {
-        Some(first) => format!(
-            "{} · {} chars",
-            first.chars().take(40).collect::<String>(),
-            chars
-        ),
-        None => format!("{chars} chars"),
+    let mut chars = text.trim_start().chars().take_while(|ch| !ch.is_control());
+    let mut caption: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        caption.push('…');
+    }
+    if caption.is_empty() {
+        format!("Pasted text  {} bytes", text.len())
+    } else {
+        format!("{caption}  {} bytes", text.len())
     }
 }
 
@@ -1057,7 +1039,7 @@ fn model_chip(app: &App) -> Node<Msg> {
     chip.child(ui::icon("chev").key("chev")).into()
 }
 
-fn effort_chip(app: &App) -> Node<Msg> {
+fn effort_chip(app: &App, caps: &Capabilities) -> Node<Msg> {
     let mut chip = ui::row()
         .key("effort")
         .role("omp.composer.effort")
@@ -1065,19 +1047,15 @@ fn effort_chip(app: &App) -> Node<Msg> {
         .align(Align::Center)
         .gap(Gap::Xs)
         .title(format!("Thinking effort: {}  ⇧⇥", app.thinking))
-        .on_click(Msg::CycleThinking)
-        .child(ui::effort(app.thinking.clone()).key("glyph"));
-    if !app.thinking.is_empty() {
-        chip = chip.child(
-            ui::text(app.thinking.clone())
-                .key("level")
-                .prop("wrap", "none"),
-        );
+        .on_click(Msg::CycleThinking);
+    if caps.has_kind(kind::EFFORT) {
+        chip = chip.child(ui::effort(app.thinking.as_str()).key("glyph"));
     }
-    chip.into()
+    chip.child(ui::text(&app.thinking).key("level").prop("wrap", "none"))
+        .into()
 }
 
-fn context_meter(app: &App) -> Node<Msg> {
+fn context_meter(app: &App, caps: &Capabilities) -> Node<Msg> {
     let percent = app.context_percent();
     let mut title = format!(
         "Context {:.0}% used\n{} of {} tokens",
@@ -1087,6 +1065,14 @@ fn context_meter(app: &App) -> Node<Msg> {
     );
     if app.auto_compaction {
         title.push_str("\nAuto-compact on");
+    }
+    if !caps.has_kind(kind::METER) {
+        return ui::text(format!("Context {percent:.0}%"))
+            .key("context")
+            .role("omp.composer.context")
+            .title(title)
+            .on_click(Msg::OpenContext)
+            .into();
     }
     ui::meter()
         .key("context")
@@ -1101,7 +1087,7 @@ fn context_meter(app: &App) -> Node<Msg> {
         .into()
 }
 
-fn composer_bar(app: &App) -> Node<Msg> {
+fn composer_bar(app: &App, caps: &Capabilities, can_submit: bool) -> Node<Msg> {
     let mut bar = ui::row()
         .key("bar")
         .role("omp.composer.bar")
@@ -1111,10 +1097,10 @@ fn composer_bar(app: &App) -> Node<Msg> {
         .gap(Gap::Sm)
         .child(model_chip(app));
     if !app.thinking.is_empty() {
-        bar = bar.child(effort_chip(app));
+        bar = bar.child(effort_chip(app, caps));
     }
     if app.streaming {
-        if let Some(rate) = app.rate {
+        if let Some(rate) = app.rate.filter(|_| caps.has_kind(kind::RATE)) {
             bar = bar.child(
                 ui::rate(rate)
                     .key("rate")
@@ -1144,21 +1130,21 @@ fn composer_bar(app: &App) -> Node<Msg> {
     );
     if app.streaming {
         bar = bar.child(
-            ui::text("Stop")
+            action_button(caps, "stop", "Stop", ButtonVariant::Danger)
                 .key("stop")
                 .role("omp.composer.stop")
-                .title("Stop  esc")
-                .tone(Tone::Error)
                 .on_click(Msg::Stop),
         );
-    } else {
-        bar = bar.child(
-            ui::kbd(["enter"])
-                .key("send")
-                .role("omp.composer.send")
-                .title("Send  ⏎")
-                .on_click(Msg::Submit),
-        );
+    }
+    if can_submit || !app.streaming {
+        let mut send = action_button(caps, "send", "Send", ButtonVariant::Primary)
+            .key("send")
+            .role("omp.composer.send")
+            .prop("disabled", !can_submit);
+        if can_submit {
+            send = send.on_click(Msg::SubmitDraft);
+        }
+        bar = bar.child(send);
     }
     bar.into()
 }
@@ -1175,16 +1161,15 @@ fn format_cost_leg(value: f64) -> String {
     if value > 0.0 && value < 0.01 {
         return format!("{value}");
     }
-    let text = if value >= 100.0 {
-        format!("{:.0}", value.round())
-    } else if value >= 10.0 {
+    if value >= 100.0 {
+        return format!("{value:.0}");
+    }
+    let text = if value >= 10.0 {
         format!("{value:.1}")
     } else {
         format!("{value:.2}")
     };
-    text.trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 fn picker_price(model: &ModelChoice) -> String {
@@ -1192,7 +1177,7 @@ fn picker_price(model: &ModelChoice) -> String {
         "free".to_string()
     } else {
         format!(
-            "${}·{}",
+            "${} / {}",
             format_cost_leg(model.cost.input),
             format_cost_leg(model.cost.output)
         )
@@ -1218,29 +1203,23 @@ fn command_icon(name: &str) -> &'static str {
 
 fn completion_overlay(app: &App) -> Option<Node<Msg>> {
     let completion = app.completion.as_ref()?;
-    let items: Vec<Node<Msg>> = completion
-        .items
-        .iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let icon = match item.kind {
-                CompletionKind::File => "file",
-                CompletionKind::Command => command_icon(&item.value),
-            };
-            ui::item(item.label.clone())
-                .key(format!("item-{index}"))
-                .detail(item.detail.clone())
-                .icon(icon)
-                .into()
-        })
-        .collect();
+    let items = completion.items.iter().enumerate().map(|(index, item)| {
+        let icon = match item.kind {
+            CompletionKind::File => "file",
+            CompletionKind::Command => command_icon(&item.value),
+        };
+        ui::item(&item.label)
+            .key(format!("item-{index}"))
+            .prop("detail", &item.detail)
+            .icon(icon)
+    });
     let selected = format!("layer.complete.select.list.item-{}", completion.selected);
     let list = ui::list()
         .key("list")
         .max_lines(8u32)
         .empty("No items")
         .selected(selected)
-        .filter(completion.prefix.clone())
+        .prop("filter", &completion.prefix)
         .on_select(|item| Msg::SelectItem(item.to_string()))
         .on_activate(|item| Msg::ActivateItem(item.to_string()))
         .children(items);
@@ -1254,20 +1233,20 @@ fn completion_overlay(app: &App) -> Option<Node<Msg>> {
     )
 }
 
-fn overlay_node(app: &App, overlay: &Overlay) -> Node<Msg> {
+fn overlay_node(app: &App, overlay: &Overlay, caps: &Capabilities, now_ms: u64) -> Node<Msg> {
     match overlay {
-        Overlay::Model(picker) => model_picker(app, picker),
-        Overlay::Usage => usage_overlay(app),
-        Overlay::Context => context_overlay(app),
+        Overlay::Model(picker) => model_picker(app, picker, caps),
+        Overlay::Usage => usage_overlay(app, caps, now_ms),
+        Overlay::Context => context_overlay(app, caps),
         Overlay::Help => help_overlay(),
     }
 }
 
 fn group_thousands(value: u64) -> String {
     let digits = value.to_string();
-    let mut out = String::new();
+    let mut out = String::with_capacity(digits.len() + (digits.len() - 1) / 3);
     for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1275,20 +1254,20 @@ fn group_thousands(value: u64) -> String {
     out
 }
 
-fn model_picker(app: &App, picker: &ModelPickerState) -> Node<Msg> {
+fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> Node<Msg> {
     let visible = app.visible_models();
     let current = app.current_selector();
     let query = picker.query.trim();
-    let mut items = Vec::new();
-    let mut ids = Vec::new();
+    if !caps.has_kind(kind::PICKER) {
+        return model_list(app, picker, &visible);
+    }
+    let mut items = Vec::with_capacity(visible.len());
+    let mut ids = Vec::with_capacity(visible.len());
     for &index in &visible {
         let model = &app.models[index];
         let selector = model.selector();
         let price = picker_price(model);
         let mut badges = Vec::new();
-        if model.is_free() {
-            badges.push(json!({"text": "free", "tone": "success"}));
-        }
         if model.vision {
             badges.push(json!({"text": "vision"}));
         }
@@ -1306,7 +1285,7 @@ fn model_picker(app: &App, picker: &ModelPickerState) -> Node<Msg> {
             }));
         }
         let title = format!(
-            "{selector} · {} ctx · {price} · {} out",
+            "{selector} | {} ctx | {price} | {} out",
             compact_count(model.context_window),
             compact_count(model.max_tokens)
         );
@@ -1393,10 +1372,10 @@ fn model_picker(app: &App, picker: &ModelPickerState) -> Node<Msg> {
         .prop("density", "snug")
         .prop("scopeStyle", "rail")
         .placeholder("Search models…")
-        .query(picker.query.clone())
+        .prop("query", &picker.query)
         .cursor(picker.query.encode_utf16().count())
-        .prop("scopes", json!(scopes))
-        .scope(picker.scope.clone())
+        .prop("scopes", scopes)
+        .prop("scope", &picker.scope)
         .prop(
             "columns",
             json!([
@@ -1405,8 +1384,8 @@ fn model_picker(app: &App, picker: &ModelPickerState) -> Node<Msg> {
                 {"id": "price", "head": "$/M", "format": "price", "priority": 2},
             ]),
         )
-        .prop("items", json!(items))
-        .prop("order", json!(order))
+        .prop("items", items)
+        .prop("order", order)
         .current(current_ids)
         .total(app.models.len() as u64)
         .empty(if picker.loading && app.models.is_empty() {
@@ -1455,6 +1434,45 @@ fn model_picker(app: &App, picker: &ModelPickerState) -> Node<Msg> {
         node = node.prop("level", level);
     }
     node.into()
+}
+
+fn model_list(app: &App, picker: &ModelPickerState, visible: &[usize]) -> Node<Msg> {
+    let mut list = ui::list()
+        .key("models")
+        .max_lines(12u32)
+        .empty(if picker.loading {
+            "Loading models…"
+        } else {
+            "No matching models"
+        });
+    for &index in visible {
+        let model = &app.models[index];
+        let selector = model.selector();
+        if picker.selected.as_ref() == Some(&selector) {
+            list = list.selected(format!("layer.model-picker.models.{index}"));
+        }
+        list = list.child(
+            ui::item(&model.name)
+                .key(index)
+                .detail(&selector)
+                .on_click(Msg::PickerActivate(selector)),
+        );
+    }
+    ui::overlay()
+        .key("model-picker")
+        .anchor(Anchor::Center)
+        .head("Models")
+        .prop("modal", true)
+        .child(ui::text(&picker.query))
+        .child(list)
+        .child(panel_action(
+            "close",
+            "Close",
+            "Close  esc".into(),
+            vec!["esc"],
+            Msg::CloseOverlay,
+        ))
+        .into()
 }
 
 fn picker_level_json(app: &App, picker: &ModelPickerState) -> Option<Value> {
@@ -1522,13 +1540,7 @@ fn stat_tile(id: &str, label: &str, value: String, sub: String) -> Node<Msg> {
         .into()
 }
 
-fn panel_action(
-    key: &str,
-    label: &str,
-    title: String,
-    keys: Vec<&str>,
-    msg: Msg,
-) -> Node<Msg> {
+fn panel_action(key: &str, label: &str, title: String, keys: Vec<&str>, msg: Msg) -> Node<Msg> {
     ui::row()
         .key(key)
         .role("omp.btn")
@@ -1541,13 +1553,12 @@ fn panel_action(
         .into()
 }
 
-fn usage_overlay(app: &App) -> Node<Msg> {
+fn usage_overlay(app: &App, caps: &Capabilities, now: u64) -> Node<Msg> {
     let total_tokens = if app.total_tokens > 0 {
         app.total_tokens
     } else {
         app.input_tokens + app.output_tokens
     };
-    let now = now_ms();
     let mut head = ui::row()
         .key("head")
         .role("omp.usage.head")
@@ -1559,7 +1570,10 @@ fn usage_overlay(app: &App) -> Node<Msg> {
                 .role("omp.usage.heading"),
         )
         .child(ui::spacer().grow(1.0));
-    if let Some(updated) = app.stats_updated_at_ms {
+    if let Some(updated) = app
+        .stats_updated_at_ms
+        .filter(|_| caps.has_kind(kind::ELAPSED))
+    {
         head = head.child(
             ui::row()
                 .key("updated")
@@ -1573,14 +1587,10 @@ fn usage_overlay(app: &App) -> Node<Msg> {
                 .child(
                     ui::elapsed()
                         .key("age")
-                        .age(now.saturating_sub(updated) as i64)
+                        .age(age(now, updated))
                         .format(ElapsedFormat::Short),
                 )
-                .child(
-                    ui::text("ago".to_string())
-                        .key("suffix")
-                        .tone(Tone::Muted),
-                ),
+                .child(ui::text("ago".to_string()).key("suffix").tone(Tone::Muted)),
         );
     }
     head = head.child(panel_action(
@@ -1601,7 +1611,7 @@ fn usage_overlay(app: &App) -> Node<Msg> {
                 "Session cost",
                 format!("${:.2}", app.cost),
                 format!(
-                    "{} prompts · {} replies",
+                    "{} prompts | {} replies",
                     app.user_messages, app.assistant_messages
                 ),
             ),
@@ -1610,7 +1620,7 @@ fn usage_overlay(app: &App) -> Node<Msg> {
                 "Tokens",
                 compact_count(total_tokens),
                 format!(
-                    "in {} · out {}",
+                    "in {} | out {}",
                     compact_count(app.input_tokens),
                     compact_count(app.output_tokens)
                 ),
@@ -1620,7 +1630,7 @@ fn usage_overlay(app: &App) -> Node<Msg> {
                 "Cache",
                 compact_count(app.cache_read + app.cache_write),
                 format!(
-                    "read {} · write {}",
+                    "read {} | write {}",
                     compact_count(app.cache_read),
                     compact_count(app.cache_write)
                 ),
@@ -1649,7 +1659,7 @@ fn usage_overlay(app: &App) -> Node<Msg> {
         .child(ui::spacer().grow(1.0))
         .child(
             ui::text(format!(
-                "{} · {} tool calls",
+                "{} | {} tool calls",
                 model_summary(app),
                 app.tool_calls
             ))
@@ -1661,14 +1671,7 @@ fn usage_overlay(app: &App) -> Node<Msg> {
         .role("omp.usage.quota")
         .gap(Gap::Sm)
         .child(context_head)
-        .child(
-            ui::meter()
-                .key("context-meter")
-                .style(MeterStyle::Bar)
-                .value((app.context_percent() / 100.0).clamp(0.0, 1.0))
-                .label(format!("{:.0}%", app.context_percent()))
-                .total(compact_count(app.context_window)),
-        );
+        .child(quota(app, caps));
     let session = ui::col()
         .key("session")
         .role("omp.usage.section")
@@ -1729,17 +1732,34 @@ fn model_summary(app: &App) -> String {
     if app.provider.is_empty() {
         app.model.clone()
     } else {
-        format!("{} · {}", app.model, provider_label(&app.provider))
+        format!("{} / {}", app.model, provider_label(&app.provider))
     }
 }
 
-fn context_overlay(app: &App) -> Node<Msg> {
-    let meter = ui::meter()
+fn quota(app: &App, caps: &Capabilities) -> Node<Msg> {
+    if app.context_window == 0 {
+        return ui::text("Context limit unavailable")
+            .tone(Tone::Muted)
+            .into();
+    }
+    let percent = app.context_percent();
+    if !caps.has_kind(kind::METER) {
+        return ui::text(format!(
+            "{percent:.0}% of {} tokens",
+            compact_count(app.context_window)
+        ))
+        .into();
+    }
+    ui::meter()
         .key("context-meter")
         .style(MeterStyle::Bar)
-        .value((app.context_percent() / 100.0).clamp(0.0, 1.0))
-        .label(format!("{:.0}%", app.context_percent()))
-        .total(compact_count(app.context_window));
+        .value((percent / 100.0).clamp(0.0, 1.0))
+        .label(format!("{percent:.0}%"))
+        .total(compact_count(app.context_window))
+        .into()
+}
+
+fn context_overlay(app: &App, caps: &Capabilities) -> Node<Msg> {
     let facts = ui::kv()
         .key("facts")
         .item("Model", app.model.clone())
@@ -1787,7 +1807,7 @@ fn context_overlay(app: &App) -> Node<Msg> {
     let body = ui::col()
         .key("context-body")
         .gap(Gap::Lg)
-        .child(meter)
+        .child(quota(app, caps))
         .child(facts)
         .child(actions);
     ui::overlay()
@@ -1822,16 +1842,11 @@ fn help_overlay() -> Node<Msg> {
         .gap(Gap::Sm)
         .child(
             ui::text(
-                "Keys: Enter send · Shift+Enter newline · Tab complete · Ctrl+C abort · Ctrl+D quit",
+                "Enter send | Shift+Enter newline | Tab complete | Ctrl+C abort | Ctrl+D quit",
             )
             .tone(Tone::Muted),
         )
-        .child(
-            ui::list()
-                .key("commands")
-                .max_lines(16u32)
-                .children(rows),
-        )
+        .child(ui::list().key("commands").max_lines(16u32).children(rows))
         .child(
             ui::row()
                 .key("actions")
@@ -1856,4 +1871,81 @@ fn help_overlay() -> Node<Msg> {
         .prop("modal", true)
         .child(body)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_phases_stop_the_clock_even_after_cancellation() {
+        let mut tool = Tool::new("shell", "bash", Value::Null);
+        tool.started_at_ms = Some(1_000);
+        assert_eq!(
+            tool_time(&tool, ToolPhase::Running, 4_000),
+            Some(ToolTime::Live(3_000))
+        );
+        assert_eq!(
+            tool_time(&tool, ToolPhase::Running, 900),
+            Some(ToolTime::Live(0))
+        );
+        assert_eq!(tool_time(&tool, ToolPhase::Cancelled, 4_000), None);
+        tool.ended_at_ms = Some(1_500);
+        for phase in [ToolPhase::Cancelled, ToolPhase::Done, ToolPhase::Errored] {
+            assert_eq!(
+                tool_time(&tool, phase, 4_000),
+                Some(ToolTime::Finished(500))
+            );
+        }
+    }
+
+    #[test]
+    fn hunk_content_that_looks_like_file_headers_is_counted() {
+        let files = [
+            DiffFile {
+                path: "one".into(),
+                diff: "--- a/one\n+++ b/one\n@@ -1 +1 @@\n--- removed\n+++ added\n".into(),
+            },
+            DiffFile {
+                path: "two".into(),
+                diff: "--- a/two\n+++ b/two\n@@ -0,0 +1 @@\n+added\n".into(),
+            },
+        ];
+        assert_eq!(diff_counts(&files), (2, 1));
+    }
+
+    #[test]
+    fn read_prefixes_do_not_double_number_existing_line_labels() {
+        assert!(is_pre_numbered("[src/lib.rs]\n  42:fn answer() {}"));
+        assert!(!is_pre_numbered("use std::io;\n42: inner label"));
+    }
+
+    #[test]
+    fn a_partial_checklist_does_not_hide_unparsed_content() {
+        let parsed = todo_items(
+            r#"[{"content":"plan","status":"done"},{"text":"build","status":"in_progress"}]"#,
+        );
+        let tasks = parsed.as_deref().unwrap_or_default();
+        assert!(matches!(
+            tasks,
+            [
+                ChecklistItem {
+                    status: Some(ItemStatus::Done),
+                    ..
+                },
+                ChecklistItem {
+                    status: Some(ItemStatus::Active),
+                    ..
+                },
+            ]
+        ));
+        assert_eq!(todo_items(r#"["first",{"unknown":"second"}]"#), None);
+    }
+
+    #[test]
+    fn model_prices_keep_integer_zeros_and_small_fractions() {
+        assert_eq!(format_cost_leg(100.0), "100");
+        assert_eq!(format_cost_leg(20.0), "20");
+        assert_eq!(format_cost_leg(0.0025), "0.0025");
+    }
 }

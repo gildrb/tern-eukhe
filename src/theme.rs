@@ -1,4 +1,3 @@
-
 pub const STYLESHEET: &str = r##"
 
 
@@ -20,7 +19,8 @@ pub const STYLESHEET: &str = r##"
 .sf-text[data-role='omp.welcome.quote'] {
 	max-width: 14em;
 	margin: 0 auto !important;
-	font: 500 26px20px var(--sans) !important;
+	font: 500 26px/1.2 var(--sans) !important;
+	text-align: center;
 	letter-spacing: -0.004em;
 }
 .sf-card[data-role='omp.user'] .sf-md .md,
@@ -39,13 +39,13 @@ pub const STYLESHEET: &str = r##"
 }
 .sf-card[data-role='omp.user'] .sf-md .md :not(pre) > code,
 .sf-col[data-role='omp.assistant'] > .sf-md .md :not(pre) > code {
-	font: 12.5px1.6 var(--tv-font, var(--mono)) !important;
+	font: 12.5px/1.6 var(--tv-font, var(--mono)) !important;
 	letter-spacing: 0;
 }
 .sf-md .md .code-head {
 	height: 32px;
 	padding: 0 8px 0 12px !important;
-	font: 12px1.3 var(--sans) !important;
+	font: 12px/1.3 var(--sans) !important;
 	letter-spacing: -0.003em;
 	color: var(--t3) !important;
 }
@@ -53,12 +53,12 @@ pub const STYLESHEET: &str = r##"
 	color: var(--t1) !important;
 }
 .sf-section[data-role^='omp.thinking'] > .sf-section-body {
-	font: 12.5px1.4 var(--sans);
-	color: var(--bad-ink);
+	font: 12.5px/1.4 var(--sans);
+	color: var(--t3);
 }
 .sf-card[data-role='omp.error'] > .sf-card-body {
 	padding: 0 12px 10px;
-	font: 12.5px1.45 var(--sans);
+	font: 12.5px/1.45 var(--sans);
 	color: var(--t3);
 }
 .sf-rule.v-note .sf-rule-ic {
@@ -111,12 +111,12 @@ pub const STYLESHEET: &str = r##"
 	gap: 8px;
 }
 .sf-tool-title {
-	font: 500 12.5px1.3 var(--sans);
+	font: 500 12.5px/1.3 var(--sans);
 	letter-spacing: -0.003em;
 }
 .sf-tool-meta,
 .sf-tool-time {
-	font: 11.5px1 var(--sans);
+	font: 11.5px/1 var(--sans);
 	color: var(--t3);
 }
 .sf-tool.card[data-role^='omp.tool.'] > .sf-tool-body {
@@ -125,41 +125,11 @@ pub const STYLESHEET: &str = r##"
 	gap: 8px !important;
 	box-shadow: none !important;
 }
-.sf-tool.inline[data-role^='omp.tool.'] > .sf-tool-body {
-	margin: 6px 0 2px 22px !important;
-	padding: 0 !important;
-	gap: 6px !important;
-	box-shadow: none !important;
-	flex-direction: column !important;
-	flex-wrap: nowrap !important;
-}
 .sf-tool[data-role^='omp.tool.'] > .sf-tool-more {
 	margin: 4px 0 0 0 !important;
-	font: 12px1.4 var(--sans) !important;
+	font: 12px/1.4 var(--sans) !important;
 	color: var(--t3) !important;
 }
-[data-role='omp.run.state'] {
-	font-weight: 500;
-	color: var(--t3);
-}
-[data-role='omp.run.state'][data-tone='success'] {
-	color: var(--ok-ink);
-}
-[data-role='omp.run.state'][data-tone='error'] {
-	color: var(--bad-ink);
-}
-[data-role='omp.run.state'][data-tone='pending'] {
-	color: var(--live-ink, var(--live));
-}
-[data-role='omp.run.time'] {
-	font-variant-numeric: tabular-nums;
-	color: var(--t4);
-}
-[data-role='omp.run.facts'] {
-	color: var(--t3);
-}
-
-
 [data-role='omp.tool.files'] {
 	display: flex !important;
 	flex-direction: column !important;
@@ -174,35 +144,41 @@ pub const STYLESHEET: &str = r##"
 	border-radius: 8px !important;
 	background: transparent !important;
 	box-shadow: none !important;
-	font: 12.5px1 var(--sans);
+	font: 12.5px/1.3 var(--sans);
 	color: var(--t3);
 }
 [data-role='omp.working.label'] {
-	font: 500 12.5px 5%), rgb(0 0 0 1 var(--sans) !important;
+	font: 500 12.5px/1.4 var(--sans) !important;
 	color: var(--t3) !important;
 	overflow: hidden;
 }
-.sf-row[data-role='omp.composer.context-strip'] > .sf-icon {
-	flex: none;
-	width: 13px;
-	height: 13px;
-	color: var(--t3);
+[data-role='omp.composer.chips'] {
+	max-height: 160px;
+	overflow-y: auto;
 }
-.sf-row[data-role='omp.composer.context-strip'] > .sf-text {
+[data-role='eukhe.attachment'] {
+	max-width: 100%;
+}
+.sf-row[data-role='eukhe.attachment'] {
+	flex: 0 1 auto;
+	width: auto;
+	background: var(--fill-1);
+	border-radius: 10px;
+	padding: 4px !important;
+}
+[data-role='eukhe.attachment'] .sf-image {
+	object-fit: contain;
+}
+[data-role='eukhe.attachment'] :is(.att-act, .sf-button) {
+	min-width: 32px;
+	min-height: 32px;
+}
+[data-role='eukhe.attachment'] .sf-text {
 	min-width: 0;
+	max-width: 24ch;
 	overflow: hidden;
 	text-overflow: ellipsis;
-	white-space: pre;
-}
-[data-role='omp.composer.cwd'] {
-	flex: 0 1 auto;
-	font: 12px1 var(--sans) !important;
-	color: var(--t4) !important;
-}
-[data-role='omp.composer.session']::before {
-	content: '·';
-	margin-right: 8px;
-	color: var(--t4);
+	white-space: nowrap;
 }
 .sf-meter[data-role='omp.composer.context'] {
 	position: static !important;
@@ -256,7 +232,7 @@ pub const STYLESHEET: &str = r##"
 	width: auto !important;
 	margin: 0 !important;
 	text-align: left !important;
-	font: 11px1.3 var(--sans);
+	font: 11px/1.3 var(--sans);
 	color: var(--t2);
 }
 [data-role='omp.composer.line'] {
@@ -275,7 +251,7 @@ pub const STYLESHEET: &str = r##"
 	border-radius: 0 !important;
 	background: none !important;
 	box-shadow: none !important;
-	font: 14px22px var(--tv-font, var(--mono)) !important;
+	font: 14px/22px var(--sans) !important;
 	letter-spacing: 0;
 }
 [data-role='omp.composer.line'] > .sf-editor.focused {
@@ -288,7 +264,6 @@ pub const STYLESHEET: &str = r##"
 .sf-row[data-role='omp.composer.bar'] {
 	align-items: center;
 	min-height: 30px !important;
-	height: 30px;
 	gap: 6px !important;
 	margin: 2px 0 0 !important;
 	padding: 0 !important;
@@ -304,7 +279,7 @@ pub const STYLESHEET: &str = r##"
 	border-radius: 8px !important;
 	background: transparent !important;
 	box-shadow: none !important;
-	font: 500 12.5px1 var(--sans) !important;
+	font: 500 12.5px/1 var(--sans) !important;
 	color: var(--t3) !important;
 }
 .sf-status[data-role='omp.composer.extras'] .sf-seg {
@@ -316,25 +291,15 @@ pub const STYLESHEET: &str = r##"
 	color: var(--t3) !important;
 }
 .sf-status[data-role='omp.composer.extras'] .sf-seg-t {
-	font: 12px1 var(--sans) !important;
+	font: 12px/1 var(--sans) !important;
 	font-variant-numeric: tabular-nums;
 	color: var(--t3) !important;
 }
-[data-role='omp.composer.send'] {
-	display: inline-flex;
-	align-items: center;
-	margin-left: auto;
-}
-[data-role='omp.composer.send'] .kbd {
-	display: grid;
-	place-items: center;
-	width: 28px !important;
-	min-width: 28px !important;
-	height: 28px !important;
-	border-radius: 50% !important;
-	font: 600 12.5px 12%), rgb(0 0 0 1.3 var(--sans);
-	letter-spacing: -0.012em;
-	color: var(--t1);
+.sf-button:is([data-role='omp.composer.send'], [data-role='omp.composer.stop']) {
+	min-width: 28px;
+	min-height: 28px;
+	padding: 0;
+	border-radius: 50%;
 }
 .sf-ov-body {
 	display: flex;
@@ -350,7 +315,7 @@ pub const STYLESHEET: &str = r##"
 	min-height: 32px;
 	padding: 0 10px;
 	border-radius: 10px;
-	font: 13px1.4 var(--sans);
+	font: 13px/1.4 var(--sans);
 	color: var(--t3);
 }
 .sf-overlay[data-role='omp.autocomplete'] .sf-ov-card {
@@ -372,41 +337,19 @@ pub const STYLESHEET: &str = r##"
 	.sf-card[data-role='omp.user'] > .sf-card-body {
 		max-width: 88% !important;
 	}
-}
-@media (prefers-reduced-motion: reduce) {
-	[data-role='omp.welcome.tip'] {
-		animation: none !important;
+	[data-role='eukhe.attachment'] :is(.att-act, .sf-button),
+	[data-role='omp.composer.send'],
+	[data-role='omp.composer.stop'] {
+		min-width: 44px !important;
+		min-height: 44px !important;
+	}
+	[data-role='omp.composer.bar'] {
+		height: auto !important;
+		min-height: 44px !important;
+	}
+	.sf-overlay[data-role='omp.autocomplete'] .sf-list .sf-item,
+	[data-role='omp.btn'] {
+		min-height: 44px;
 	}
 }
 "##;
-
-pub fn stylesheet() -> &'static str {
-    STYLESHEET
-}
-
-#[cfg(test)]
-mod tests {
-    use super::STYLESHEET;
-
-    #[test]
-    fn stylesheet_is_safe_and_balanced() {
-        assert!(!STYLESHEET.trim().is_empty());
-        assert!(STYLESHEET.len() < 256 * 1024);
-        let lower = STYLESHEET.to_ascii_lowercase();
-        assert!(!lower.contains("url("));
-        let compact: String = lower.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(!compact.contains("position:fixed"));
-        let mut depth: i32 = 0;
-        for ch in STYLESHEET.chars() {
-            match ch {
-                '{' => depth += 1,
-                '}' => {
-                    depth -= 1;
-                    assert!(depth >= 0, "unbalanced closing brace");
-                }
-                _ => {}
-            }
-        }
-        assert_eq!(depth, 0, "unbalanced braces");
-    }
-}

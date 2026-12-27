@@ -1,23 +1,21 @@
+#![forbid(unsafe_code)]
+
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
 use eukhe_tern::{
-    app,
-    mobile::{self, FeatureSet},
-    model, paste,
-    paste::PasteController,
-    protocol::Frame,
-    rpc::{binary, Rpc},
-    view,
+    app::{self, drain_events, handle_msg, initial_commands, now_ms, Key},
+    media::{copy_image, Image},
+    mobile::Phase,
+    model::{App, Attachment, Msg},
+    paste::{self, PasteController, Transition},
+    rpc::{binary, interactive_resume, workspace, Rpc},
+    upload::Uploads,
+    view::{build_view_at, EDITOR_ID},
 };
-
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use app::{
-    apply_frame, apply_native_edit, apply_paste, handle_key, handle_msg, initial_commands,
-    refresh_stats_if_needed, submit_text, undo_draft, PasteAction,
-};
-use model::{App, Attachment, Msg};
 use tern_sdk::wire::{feature, Event, Font};
 use tern_sdk::{Input, Options, Session, SurfaceOptions};
-use view::{build_view_at, EDITOR_ID};
 
 fn main() {
     if let Err(error) = run() {
@@ -28,12 +26,18 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+    let flags = args.iter().take_while(|arg| arg.as_str() != "--");
+    if flags.clone().any(|arg| arg == "--help" || arg == "-h") {
         print_help();
         return Ok(());
     }
-    if let Some(dir) = cwd_from_args(&args) {
-        let _ = std::env::set_current_dir(dir);
+    if flags.clone().any(|arg| arg == "--version" || arg == "-V") {
+        println!("eukhe-tern {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+    let cwd = workspace(&args)?;
+    if interactive_resume(&args) {
+        return fallback_tui(&args);
     }
     let options = Options::new()
         .app("eukhe-tern")
@@ -51,61 +55,69 @@ fn run() -> Result<(), String> {
             ),
             Err(error) => return Err(format!("failed to connect to Tern: {error}")),
         };
-    let (reply_features, apc, credits, kinds) = {
-        let caps = session.caps();
-        (
-            caps.features.clone(),
-            caps.apc,
-            caps.credits,
-            caps.kinds.clone(),
-        )
-    };
-    let mut features = FeatureSet::from_reply(&reply_features, apc, credits, &kinds);
-    let waker = session.waker();
-    let mut rpc = Rpc::start(&args, waker)?;
-    let surface = session
-        .open(
-            SurfaceOptions::inline()
-                .chat(true)
-                .font(Font::Sans)
-                .title("eukhe")
-                .role("eukhe.session")
-                .closable(true),
-        )
-        .map_err(|error| format!("failed to open Tern surface: {error}"))?;
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|_| ".".to_string());
-    let mut app = App::new(cwd);
-    if let Err(error) = session.stylesheet(surface, "theme", Some(eukhe_tern::theme::STYLESHEET)) {
-        app.set_note(format!("failed to install stylesheet: {error}"));
-    }
-    let mut phase = mobile::Phase::Starting;
-    let mut paste_controller = PasteController::new();
-    if let Err(error) = initial_commands(&mut rpc) {
-        let _ = session.close();
-        return Err(error);
-    }
     session
-        .render(surface, build_view_at(&app, &features, phase, now_ms()))
+        .write_raw(paste::enable().as_bytes())
+        .map_err(|error| error.to_string())?;
+    let result = chat(&mut session, &args, App::new(cwd));
+    let restore = session.write_raw(paste::disable().as_bytes());
+    let close = session.close();
+    result.and(
+        restore
+            .and(close)
+            .map_err(|error| format!("Failed to close Tern: {error}")),
+    )
+}
+
+fn start_rpc(args: &[String], waker: Option<tern_sdk::Waker>) -> Result<Rpc, String> {
+    let mut rpc = Rpc::start(args, move || {
+        if let Some(waker) = &waker {
+            waker.wake();
+        }
+    })?;
+    initial_commands(&mut rpc)?;
+    Ok(rpc)
+}
+
+fn chat(session: &mut Session<Msg>, args: &[String], mut app: App) -> Result<(), String> {
+    let mut rpc = start_rpc(args, session.waker())?;
+    let mut options = SurfaceOptions::inline()
+        .chat(true)
+        .title("Eukhe")
+        .role("eukhe.session")
+        .closable(true);
+    if session.caps().has_feature(feature::FONT) {
+        options = options.font(Font::Sans);
+    }
+    let surface = session
+        .open(options)
+        .map_err(|error| format!("Failed to open chat: {error}"))?;
+    if session.caps().has_feature(feature::STYLES) {
+        session
+            .stylesheet(surface, "theme", Some(eukhe_tern::theme::STYLESHEET))
+            .map_err(|error| format!("Failed to install chat styles: {error}"))?;
+    }
+    let mut clipboard = Clipboard::new(session.waker());
+    let mut transfer = None;
+    session
+        .render(
+            surface,
+            build_view_at(&app, session.caps(), Phase::Starting, now_ms()),
+        )
         .map_err(|error| format!("failed to render: {error}"))?;
     app.dirty = false;
     session
         .focus(surface, Some(EDITOR_ID))
         .map_err(|error| format!("failed to focus editor: {error}"))?;
     let mut editor_focused = true;
-    session
-        .write_raw(paste::enable().as_bytes())
-        .map_err(|error| format!("failed to enable enhanced paste: {error}"))?;
-    report_dir(&mut session, std::path::Path::new(&app.cwd));
+    let poll = session
+        .waker()
+        .is_none()
+        .then_some(Duration::from_millis(32));
+    report_dir(session, std::path::Path::new(&app.cwd));
     let surface_id = session.surface_id(surface).to_string();
     loop {
-        drain_events(&mut app, &mut rpc);
-        refresh_stats_if_needed(&mut rpc, &mut app);
-        if phase == mobile::Phase::Starting && app.model != "no model" {
-            phase = mobile::Phase::Running;
-            app.dirty = true;
-        }
+        drain_events(&mut rpc, &mut app)?;
+        clipboard.update(session, &mut app, transfer.take());
         let wants_editor_focus = app.overlay.is_none();
         if wants_editor_focus != editor_focused {
             editor_focused = wants_editor_focus;
@@ -115,67 +127,85 @@ fn run() -> Result<(), String> {
             app.dirty = true;
         }
         if app.dirty {
+            let phase = if app.ready && rpc.history_loaded() {
+                Phase::Running
+            } else {
+                Phase::Starting
+            };
             session
-                .render(surface, build_view_at(&app, &features, phase, now_ms()))
+                .render(
+                    surface,
+                    build_view_at(&app, session.caps(), phase, now_ms()),
+                )
                 .map_err(|error| format!("failed to render: {error}"))?;
             app.dirty = false;
         }
         if app.quit {
             break;
         }
-        let timeout = if session.waker().is_some() {
-            None
-        } else {
-            Some(Duration::from_millis(16))
-        };
-        match session.next(timeout) {
-            Ok(Some(Input::Key(key))) => handle_key(&mut rpc, &mut app, &key),
-            Ok(Some(Input::Msg(msg, _))) => handle_msg(&mut rpc, &mut app, msg),
-            Ok(Some(Input::Event(Event::Edit(edit)))) => {
-                if app.overlay.is_none() {
-                    apply_native_edit(&mut app, &edit);
+        let timeout = poll.or_else(|| clipboard.controller.timeout());
+        match session
+            .next(timeout)
+            .map_err(|error| format!("Tern connection failed: {error}"))?
+        {
+            Some(Input::Key(key)) if key.name == "paste" => {
+                if let Some(text) = key.text {
+                    clipboard.uploads.paste(&mut app, text);
                 }
             }
-            Ok(Some(Input::Event(Event::Undo(_)))) => {
-                if app.overlay.is_none() {
-                    undo_draft(&mut app);
+            Some(Input::Key(key)) => app::handle_key(
+                &mut rpc,
+                &mut app,
+                &Key {
+                    name: &key.name,
+                    text: key.text.as_deref(),
+                    ctrl: key.ctrl,
+                    shift: key.shift,
+                    alt: key.alt,
+                    meta: key.meta,
+                },
+            ),
+            Some(Input::Msg(msg, _)) => {
+                if let Some(attachment) = handle_msg(&mut rpc, &mut app, msg) {
+                    if let Err(error) = clipboard.copy(session, attachment) {
+                        app.set_note(error);
+                    }
                 }
             }
-            Ok(Some(Input::Event(Event::Send(send)))) => {
-                if app.overlay.is_none() {
-                    submit_text(&mut rpc, &mut app, send.text);
+            Some(Input::Event(Event::Edit(edit))) => {
+                if app.overlay.is_none() && edit.id == EDITOR_ID {
+                    app::apply_native_edit(&mut app, &edit);
                 }
             }
-            Ok(Some(Input::Event(Event::Action(action)))) => {
+            Some(Input::Event(Event::Undo(undo))) => {
+                if app.overlay.is_none() && undo.id == EDITOR_ID {
+                    app::undo_draft(&mut app);
+                }
+            }
+            Some(Input::Event(Event::Send(send))) => {
+                if app.overlay.is_none() && send.id == EDITOR_ID {
+                    app::submit_text(&mut rpc, &mut app, send.text);
+                }
+            }
+            Some(Input::Event(Event::Action(action))) => {
                 if action.act == "session.move" {
                     if let Some(dir) = action.value.as_ref().and_then(|value| value.as_str()) {
-                        if move_backend(&args, &mut rpc, &mut app, dir, session.waker()) {
-                            report_dir(&mut session, std::path::Path::new(dir));
+                        if move_backend(args, &mut rpc, &mut app, dir, session.waker()) {
+                            report_dir(session, std::path::Path::new(&app.cwd));
                         }
                     }
                 }
             }
-            Ok(Some(Input::Event(Event::Toggle(toggle)))) => {
+            Some(Input::Event(Event::Toggle(toggle))) => {
                 if toggle.sf.as_deref().is_none_or(|sf| sf == surface_id) {
                     let key = toggle.key.as_ref().and_then(|value| value.as_str());
                     if let Some(key) = key.filter(|key| toggle.id == format!("main.{key}")) {
                         let collapsed = toggle.open.map_or(toggle.collapsed, |open| !open);
-                        handle_msg(
-                            &mut rpc,
-                            &mut app,
-                            Msg::ToggleTool {
-                                id: key.to_string(),
-                                collapsed,
-                            },
-                        );
+                        app.set_tool_collapsed(key, collapsed);
                     }
                 }
             }
-            Ok(Some(Input::Event(Event::Features(features_event)))) => {
-                features.restate(&features_event.features);
-                app.dirty = true;
-            }
-            Ok(Some(Input::Event(Event::Gone(gone)))) => {
+            Some(Input::Event(Event::Gone(gone))) => {
                 if gone.sf.as_deref() == Some(surface_id.as_str())
                     || gone.ids.iter().any(|id| id == &surface_id)
                 {
@@ -183,43 +213,27 @@ fn run() -> Result<(), String> {
                 }
                 app.dirty = true;
             }
-            Ok(Some(Input::Event(Event::Error(error)))) => {
+            Some(Input::Event(Event::Error(error))) => {
                 app.set_note(format!("Tern: {}", error.msg));
             }
-            Ok(Some(Input::Event(Event::Resize(_) | Event::Theme(_) | Event::Motion(_)))) => {
+            Some(Input::Event(
+                Event::Resize(_) | Event::Theme(_) | Event::Motion(_) | Event::Features(_),
+            )) => {
                 app.dirty = true;
             }
-            Ok(Some(Input::Event(_))) => {}
-            Ok(Some(Input::Clipboard(bytes))) => {
-                match apply_paste(&mut app, &mut paste_controller, &bytes) {
-                    PasteAction::None => {}
-                    PasteAction::Write(raw) => {
-                        if let Err(error) = session.write_raw(raw.as_bytes()) {
-                            app.set_note(format!("failed to read the clipboard: {error}"));
-                        }
-                    }
-                    PasteAction::Note(note) => app.set_note(note),
-                }
-                register_blobs(&mut session, &mut app);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let message = format!("Tern connection failed: {error}");
-                let _ = session.close();
-                return Err(message);
-            }
+            Some(Input::Event(_)) | None => {}
+            Some(Input::Clipboard(bytes)) => transfer = clipboard.feed(&mut app, &bytes),
         }
     }
-    let _ = session.write_raw(paste::disable().as_bytes());
-    session
-        .close()
-        .map_err(|error| format!("failed to close Tern surface: {error}"))?;
     Ok(())
 }
 
 fn should_fallback() -> bool {
-    std::env::var("EUKHE_TERN_ACTIVE").as_deref() == Ok("1")
+    std::env::var("EUKHE_TERN_ACTIVE").is_ok_and(|value| value == "1")
         || std::env::var("TERM_PROGRAM").is_ok_and(|value| value.eq_ignore_ascii_case("tern"))
+        || ["TERN_EXE", "TERN_LENSES", "TERN_COMPLETE", "TERN_ACP"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
 }
 
 fn fallback_tui(args: &[String]) -> Result<(), String> {
@@ -238,19 +252,6 @@ fn fallback_tui(args: &[String]) -> Result<(), String> {
             .map_err(|error| format!("failed to start eukhe: {error}"))?;
         std::process::exit(status.code().unwrap_or(1));
     }
-}
-
-fn cwd_from_args(args: &[String]) -> Option<std::path::PathBuf> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == "--cwd" {
-            return iter.next().map(std::path::PathBuf::from);
-        }
-        if let Some(value) = arg.strip_prefix("--cwd=") {
-            return Some(std::path::PathBuf::from(value));
-        }
-    }
-    None
 }
 
 fn report_dir(session: &mut Session<Msg>, dir: &std::path::Path) {
@@ -281,37 +282,40 @@ fn move_backend(
     dir: &str,
     waker: Option<tern_sdk::Waker>,
 ) -> bool {
-    let current = std::env::current_dir().ok();
-    if current.as_deref() == Some(std::path::Path::new(dir)) {
+    if app.streaming || app.sending() || app.pasting {
+        app.set_note("Finish this turn before moving the session".into());
         return false;
     }
-    if let Err(error) = std::env::set_current_dir(dir) {
-        app.set_note(format!("cannot move to {dir}: {error}"));
-        app.dirty = true;
-        return false;
-    }
-    let resume = app.session_file.clone();
-    let moved_args = args_for_move(args, dir, resume.as_deref());
-    let next = match Rpc::start(&moved_args, waker) {
+    let resume = app.session_file.as_deref();
+    let moved_args = args_for_move(args, dir, resume);
+    let cwd = match workspace(&moved_args) {
+        Ok(cwd) if cwd == app.cwd => return false,
+        Ok(cwd) => cwd,
+        Err(error) => {
+            app.set_note(error);
+            return false;
+        }
+    };
+    let next = match start_rpc(&moved_args, waker) {
         Ok(next) => next,
         Err(error) => {
             app.set_note(error);
-            app.dirty = true;
             return false;
         }
     };
     *rpc = next;
-    app.apply_move(dir.to_string(), resume.is_none());
-    if let Err(error) = initial_commands(rpc) {
-        app.set_note(error);
-    }
-    app.dirty = true;
+    app.apply_move(cwd, resume.is_none());
     true
 }
 
 fn args_for_move(args: &[String], dir: &str, resume: Option<&str>) -> Vec<String> {
-    let mut moved = Vec::new();
-    let mut iter = args.iter().peekable();
+    let split = args
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(args.len());
+    let (flags, tail) = args.split_at(split);
+    let mut moved = Vec::with_capacity(args.len() + 4);
+    let mut iter = flags.iter().peekable();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--cwd" => {
@@ -330,79 +334,202 @@ fn args_for_move(args: &[String], dir: &str, resume: Option<&str>) -> Vec<String
         }
     }
     if let Some(path) = resume {
-        moved.push("--resume".to_string());
-        moved.push(path.to_string());
+        moved.push("--resume".into());
+        moved.push(path.into());
     }
-    moved.push("--cwd".to_string());
-    moved.push(dir.to_string());
+    moved.push("--cwd".into());
+    moved.push(dir.into());
+    moved.extend_from_slice(tail);
     moved
 }
 
-fn register_blobs(session: &mut Session<Msg>, app: &mut App) {
-    let mut failed = false;
-    for attachment in app.attachments.iter_mut() {
-        let Attachment::Image {
-            data, mime, blob, ..
-        } = attachment
-        else {
+struct Clipboard {
+    controller: PasteController,
+    uploads: Uploads,
+    copying: Option<mpsc::Receiver<Result<(), String>>>,
+}
+
+impl Clipboard {
+    fn new(wake: Option<tern_sdk::Waker>) -> Self {
+        Self {
+            controller: PasteController::new(),
+            uploads: Uploads::new(move || {
+                if let Some(wake) = &wake {
+                    wake.wake();
+                }
+            }),
+            copying: None,
+        }
+    }
+
+    fn update(&mut self, session: &mut Session<Msg>, app: &mut App, mut step: Option<Transition>) {
+        if let Some(copying) = &self.copying {
+            let result = match copying.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("Clipboard worker exited".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.copying = None;
+                app.set_note(result.err().unwrap_or_else(|| "Image copied".into()));
+            }
+        }
+        let first = app.attachments.len();
+        self.uploads.drain(app);
+        self.controller.expire();
+        while let Some(transition) = step.take().or_else(|| self.controller.next_ready()) {
+            match transition {
+                Transition::Ignored => {}
+                Transition::Read(request) => {
+                    if let Err(error) = session.write_raw(request.as_bytes()) {
+                        self.controller = PasteController::new();
+                        app.set_note(format!("Clipboard read failed: {error}"));
+                    }
+                }
+                Transition::Failed(error) => app.set_note(error.to_string()),
+                Transition::Done { mime, bytes } if mime.starts_with("image/") => {
+                    match Image::from_bytes(bytes) {
+                        Ok(image) if image.mime == mime => self.uploads.image(app, image),
+                        Ok(_) => app
+                            .set_note("Clipboard image does not match the advertised type".into()),
+                        Err(error) => app.set_note(error),
+                    }
+                }
+                Transition::Done { bytes, .. } => match String::from_utf8(bytes) {
+                    Ok(text) => self.uploads.paste(app, text),
+                    Err(_) => app.set_note("Clipboard text is not UTF-8".into()),
+                },
+            }
+        }
+        let active = self.controller.is_reading() || self.uploads.busy();
+        app.dirty |= active != app.pasting;
+        app.pasting = active;
+        if first < app.attachments.len() {
+            preview_images(session, app, first);
+        }
+    }
+
+    fn copy(&mut self, session: &mut Session<Msg>, item: &Attachment) -> Result<(), String> {
+        if self.copying.is_some() {
+            return Err("An image is already being copied".into());
+        }
+        match item {
+            Attachment::Image { image, .. } => {
+                let image = Arc::clone(image);
+                let wake = session.waker();
+                let (tx, rx) = mpsc::sync_channel(1);
+                std::thread::Builder::new()
+                    .spawn(move || {
+                        let _ = tx.send(copy_image(&image));
+                        if let Some(wake) = wake {
+                            wake.wake();
+                        }
+                    })
+                    .map_err(|error| format!("Cannot start clipboard transfer: {error}"))?;
+                self.copying = Some(rx);
+                Ok(())
+            }
+            Attachment::TextChip { text } => {
+                copy_text(session, text).map_err(|error| format!("Clipboard write failed: {error}"))
+            }
+        }
+    }
+
+    fn feed(&mut self, app: &mut App, bytes: &[u8]) -> Option<Transition> {
+        if bytes.starts_with(b"type=write:") {
+            if bytes
+                .split(|&byte| byte == b':')
+                .any(|field| field == b"status=DONE")
+            {
+                app.set_note("Copied to clipboard".into());
+            } else {
+                app.set_note("Tern declined the clipboard write".into());
+            }
+            return None;
+        }
+        Some(self.controller.feed(bytes))
+    }
+}
+
+fn preview_images(session: &mut Session<Msg>, app: &mut App, first: usize) {
+    let caps = session.caps();
+    if !caps.has_feature(feature::BLOBS) || !(caps.has_kind("image") || caps.has_kind("attachment"))
+    {
+        return;
+    }
+    let mut preview_error = None;
+    for item in &mut app.attachments[first..] {
+        let Attachment::Image { image, blob } = item else {
             continue;
         };
-        if blob.is_some() || data.is_empty() {
+        if image.bytes.len() > 16 * 1024 * 1024 || image.width.max(image.height) > 4096 {
             continue;
         }
-        match paste::b64_decode(data.as_bytes()) {
-            Ok(bytes) => match session.blob(bytes, Some(mime.as_str())) {
-                Ok(id) => *blob = Some(id),
-                Err(_) => failed = true,
-            },
-            Err(_) => failed = true,
+        match session.blob(image.bytes.clone(), Some(image.mime)) {
+            Ok(id) => *blob = Some(id),
+            Err(error) => preview_error = Some(error),
         }
     }
-    if failed {
-        app.set_note("failed to attach an image".to_string());
+    if let Some(error) = preview_error {
+        app.set_note(format!("Image attached without a preview: {error}"));
     }
 }
 
-fn drain_events(app: &mut App, rpc: &mut Rpc) {
-    let now_ms = now_ms();
-    while let Ok(message) = rpc.events().try_recv() {
-        match message {
-            Some(line) => {
-                trace_frame(&line);
-                if let Some(frame) = Frame::parse(&line) {
-                    apply_frame(rpc, app, frame, now_ms);
-                }
-            }
-            None => {
-                app.quit = true;
-                app.set_note("eukhe backend disconnected".to_string());
-            }
-        }
+fn copy_text(session: &mut Session<Msg>, text: &str) -> Result<(), tern_sdk::Error> {
+    session.write_raw(b"\x1b]5522;type=write:id=eukhe\x1b\\")?;
+    let mut packet = format!(
+        "\x1b]5522;type=wdata:mime={};",
+        STANDARD.encode("text/plain")
+    );
+    let header = packet.len();
+    for chunk in text.as_bytes().chunks(3072) {
+        packet.truncate(header);
+        STANDARD.encode_string(chunk, &mut packet);
+        packet.push_str("\x1b\\");
+        session.write_raw(packet.as_bytes())?;
     }
-}
-
-fn trace_frame(line: &str) {
-    let Ok(path) = std::env::var("EUKHE_TERN_TRACE") else {
-        return;
-    };
-    use std::io::Write as _;
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
-}
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as u64)
-        .unwrap_or(0)
+    session.write_raw(b"\x1b]5522;type=wdata\x1b\\")
 }
 
 fn print_help() {
-    println!("eukhe-tern - Tern Surface Protocol native chat frontend for Eukhe");
+    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
     println!("usage: eukhe-tern [EUKHE ARGS...]");
     println!("Run inside a Tern pane. Arguments are passed to `eukhe --mode rpc`.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_retargets_only_the_active_session_and_preserves_literal_arguments() {
+        let args = [
+            "--cwd",
+            "old",
+            "-c",
+            "--resume=old",
+            "--fork",
+            "earlier",
+            "--model",
+            "custom",
+            "--",
+            "--cwd",
+            "literal",
+        ]
+        .map(String::from);
+        assert_eq!(
+            args_for_move(&args, "next", Some("current")),
+            [
+                "--model", "custom", "--resume", "current", "--cwd", "next", "--", "--cwd",
+                "literal"
+            ]
+        );
+        let scratch = ["--no-session", "--cwd=old"].map(String::from);
+        assert_eq!(
+            args_for_move(&scratch, "next", None),
+            ["--no-session", "--cwd", "next"]
+        );
+    }
 }

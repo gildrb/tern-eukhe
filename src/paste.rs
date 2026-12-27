@@ -1,423 +1,477 @@
+use std::collections::VecDeque;
+use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
-pub const PASTE_MAX_LINES: usize = 10;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-pub const PASTE_MAX_CHARS: usize = 1000;
+use crate::media::MAX_IMAGE_BYTES;
 
-pub const MIME_PRIORITY: &[&str] = &[
+const MAX_PASTES: usize = 4;
+const INACTIVITY: Duration = Duration::from_secs(15);
+const MAX_LISTING_BYTES: usize = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 4096;
+const MAX_PASSWORD_BYTES: usize = 512;
+const MIME_PRIORITY: &[&str] = &[
     "image/png",
     "image/jpeg",
     "image/webp",
     "image/gif",
-    "text/html",
+    "text/uri-list",
     "text/plain",
+    "text/html",
 ];
 
-pub fn enable() -> String {
-    "\x1b[?5522h".to_string()
+pub fn enable() -> &'static str {
+    "\x1b[?5522h"
 }
 
-pub fn disable() -> String {
-    "\x1b[?5522l".to_string()
+pub fn disable() -> &'static str {
+    "\x1b[?5522l"
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub fn should_collapse_text(text: &str) -> bool {
+    text.chars().nth(1000).is_some() || text.split('\n').nth(10).is_some()
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum PasteError {
-    NotPaste,
-    Malformed(&'static str),
+    Malformed,
     Base64,
+    Refused,
+    Unsupported,
+    Empty,
+    TooLarge,
+    Busy,
+    Timeout,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl fmt::Display for PasteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "invalid clipboard packet or sequence",
+            Self::Base64 => "invalid clipboard encoding",
+            Self::Refused => "clipboard read refused",
+            Self::Unsupported => "no supported clipboard type",
+            Self::Empty => "clipboard paste was empty",
+            Self::TooLarge => "clipboard paste exceeds the size limit",
+            Self::Busy => "too many pastes in progress",
+            Self::Timeout => "Clipboard transfer timed out. Paste again.",
+        })
+    }
+}
+
+impl std::error::Error for PasteError {}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Transition {
     Ignored,
-    Offered {
-        password: Vec<u8>,
-        mimes: Vec<String>,
+    Read(String),
+    Done { mime: String, bytes: Vec<u8> },
+    Failed(PasteError),
+}
+
+#[derive(Default)]
+pub struct PasteController {
+    pending: VecDeque<Transfer>,
+}
+
+impl PasteController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_reading(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn timeout(&self) -> Option<Duration> {
+        self.pending
+            .iter()
+            .filter_map(Transfer::deadline)
+            .min()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn expire(&mut self) {
+        if !self.pending.is_empty() {
+            self.expire_at(Instant::now());
+        }
+    }
+
+    fn expire_at(&mut self, now: Instant) {
+        for transfer in &mut self.pending {
+            if transfer.expired(now) {
+                *transfer = Transfer::Failed(PasteError::Timeout);
+            }
+        }
+    }
+
+    pub fn feed(&mut self, bytes: &[u8]) -> Transition {
+        self.feed_at(bytes, Instant::now())
+    }
+
+    fn feed_at(&mut self, bytes: &[u8], now: Instant) -> Transition {
+        let packet = match Packet::parse(bytes) {
+            Ok(None) => return Transition::Ignored,
+            Ok(Some(packet)) => packet,
+            Err(error) => return Transition::Failed(error),
+        };
+        if let Some(transfer) = self.pending.iter_mut().find(|t| t.matches(&packet)) {
+            match transfer.advance(&packet, now) {
+                Ok(Some(request)) => return Transition::Read(request),
+                Ok(None) => {}
+                Err(error) => *transfer = Transfer::Failed(error),
+            }
+            return self.next_ready().unwrap_or(Transition::Ignored);
+        }
+        match (packet.password, packet.id, packet.status) {
+            (Some(password), None, Some("OK")) => {
+                if self.pending.len() == MAX_PASTES {
+                    return Transition::Failed(PasteError::Busy);
+                }
+                match Transfer::offer(password, &packet, now) {
+                    Ok(offer) => self.pending.push_back(offer),
+                    Err(error) => return Transition::Failed(error),
+                }
+                Transition::Ignored
+            }
+            (None, Some(_), _) | (Some(_), None, Some("DATA" | "DONE")) => Transition::Ignored,
+            _ if matches!(packet.frame(), Err(PasteError::Refused)) => {
+                Transition::Failed(PasteError::Refused)
+            }
+            _ => Transition::Failed(PasteError::Malformed),
+        }
+    }
+
+    pub fn next_ready(&mut self) -> Option<Transition> {
+        let result = match self.pending.front_mut()? {
+            Transfer::Done { mime, bytes } => Transition::Done {
+                mime: (*mime).to_owned(),
+                bytes: std::mem::take(bytes),
+            },
+            Transfer::Failed(error) => Transition::Failed(*error),
+            Transfer::Offer { .. } | Transfer::Read { .. } => return None,
+        };
+        self.pending.pop_front();
+        Some(result)
+    }
+}
+
+enum Transfer {
+    Offer {
+        password: String,
+        primary: bool,
+        listing: Vec<u8>,
+        deadline: Instant,
     },
-    Chunk {
-        mime: String,
-        bytes: Vec<u8>,
+    Read {
+        id: String,
+        mime: &'static str,
+        encoded: String,
+        bytes: Option<Vec<u8>>,
+        deadline: Instant,
     },
     Done {
-        mime: String,
+        mime: &'static str,
         bytes: Vec<u8>,
     },
     Failed(PasteError),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum State {
-    Idle,
-    AwaitingChoice {
-        password: Vec<u8>,
-        offered: Vec<String>,
-    },
-    Reading {
-        password: Vec<u8>,
-        mime: Option<String>,
-        chunks: Vec<Vec<u8>>,
-    },
+impl Transfer {
+    fn deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Offer { deadline, .. } | Self::Read { deadline, .. } => Some(*deadline),
+            Self::Done { .. } | Self::Failed(_) => None,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        self.deadline().is_some_and(|deadline| deadline <= now)
+    }
+
+    fn offer(password: &str, packet: &Packet<'_>, now: Instant) -> Result<Self, PasteError> {
+        let Frame::Ok { primary } = packet.frame()? else {
+            return Err(PasteError::Malformed);
+        };
+        if password.is_empty()
+            || STANDARD
+                .decode_slice(password, &mut [0; MAX_PASSWORD_BYTES])
+                .is_err()
+        {
+            return Err(PasteError::Base64);
+        }
+        Ok(Self::Offer {
+            password: password.to_owned(),
+            primary,
+            listing: Vec::new(),
+            deadline: now + INACTIVITY,
+        })
+    }
+
+    fn matches(&self, packet: &Packet<'_>) -> bool {
+        match self {
+            Self::Offer { password, .. } => packet.password == Some(password.as_str()),
+            Self::Read { id, .. } => packet.id == Some(id.as_str()),
+            Self::Done { .. } | Self::Failed(_) => false,
+        }
+    }
+
+    fn advance(&mut self, packet: &Packet<'_>, now: Instant) -> Result<Option<String>, PasteError> {
+        if self.expired(now) {
+            return Err(PasteError::Timeout);
+        }
+        match (&mut *self, packet.frame()?) {
+            (
+                Self::Offer {
+                    listing, deadline, ..
+                },
+                Frame::Data("Lg==", data),
+            ) => {
+                append(listing, data, MAX_LISTING_BYTES)?;
+                if !data.is_empty() {
+                    *deadline = now + INACTIVITY;
+                }
+            }
+            (
+                Self::Offer {
+                    password,
+                    primary,
+                    listing,
+                    ..
+                },
+                Frame::Done,
+            ) => {
+                static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+                let types = std::str::from_utf8(listing).map_err(|_| PasteError::Malformed)?;
+                let mime = MIME_PRIORITY
+                    .iter()
+                    .copied()
+                    .find(|&mime| types.split_ascii_whitespace().any(|t| t == mime))
+                    .ok_or(PasteError::Unsupported)?;
+                let id = format!("eukhe-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+                let location = if *primary { ":loc=primary" } else { "" };
+                let encoded = STANDARD.encode(mime);
+                let request = format!(
+                    "\x1b]5522;type=read:id={id}{location}:pw={password}:name=UGFzdGUgZXZlbnQ=;{encoded}\x1b\\"
+                );
+                *self = Self::Read {
+                    id,
+                    mime,
+                    encoded,
+                    bytes: None,
+                    deadline: now + INACTIVITY,
+                };
+                return Ok(Some(request));
+            }
+            (
+                Self::Read {
+                    bytes: slot @ None,
+                    deadline,
+                    ..
+                },
+                Frame::Ok { .. },
+            ) => {
+                *slot = Some(Vec::new());
+                *deadline = now + INACTIVITY;
+            }
+            (
+                Self::Read {
+                    encoded,
+                    bytes: Some(bytes),
+                    deadline,
+                    ..
+                },
+                Frame::Data(mime, data),
+            ) if mime == encoded.as_str() => {
+                let limit = MAX_IMAGE_BYTES.min(bytes.len() + READ_CHUNK_BYTES);
+                append(bytes, data, limit)?;
+                if !data.is_empty() {
+                    *deadline = now + INACTIVITY;
+                }
+            }
+            (
+                Self::Read {
+                    mime,
+                    bytes: Some(bytes),
+                    ..
+                },
+                Frame::Done,
+            ) => {
+                if bytes.is_empty() {
+                    return Err(PasteError::Empty);
+                }
+                *self = Self::Done {
+                    mime,
+                    bytes: std::mem::take(bytes),
+                };
+            }
+            _ => return Err(PasteError::Malformed),
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct Packet<'a> {
+    status: Option<&'a str>,
+    id: Option<&'a str>,
+    password: Option<&'a str>,
+    location: Option<&'a str>,
+    mime: Option<&'a str>,
+    data: &'a [u8],
+}
+
+enum Frame<'a> {
+    Ok { primary: bool },
+    Data(&'a str, &'a [u8]),
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PasteController {
-    state: State,
-}
-
-impl PasteController {
-    pub fn new() -> Self {
-        PasteController { state: State::Idle }
-    }
-
-    pub fn feed(&mut self, bytes: &[u8]) -> Transition {
-        match parse_packet(bytes) {
-            Err(PasteError::NotPaste) => Transition::Ignored,
-            Err(e) => Transition::Failed(e),
-            Ok(packet) => self.handle(packet),
-        }
-    }
-
-    fn handle(&mut self, packet: Packet) -> Transition {
-        let state = std::mem::replace(&mut self.state, State::Idle);
-        match (state, packet) {
-            (State::Idle, Packet::Ok { password })
-            | (State::Done, Packet::Ok { password })
-            | (State::AwaitingChoice { .. }, Packet::Ok { password })
-            | (State::Reading { .. }, Packet::Ok { password }) => {
-                self.state = State::AwaitingChoice {
-                    password,
-                    offered: Vec::new(),
-                };
-                Transition::Ignored
-            }
-
-            (
-                State::AwaitingChoice {
-                    password,
-                    mut offered,
-                },
-                Packet::Data { mime, data },
-            ) => {
-                if mime == "." {
-                    offered = listing_lines(&data);
-                } else {
-                    offered.push(mime);
-                }
-                self.state = State::AwaitingChoice { password, offered };
-                Transition::Ignored
-            }
-            (state @ State::Idle, Packet::Data { .. })
-            | (state @ State::Done, Packet::Data { .. }) => {
-                self.state = state;
-                Transition::Ignored
-            }
-            (
-                State::Reading {
-                    password,
-                    mut mime,
-                    mut chunks,
-                },
-                Packet::Data {
-                    mime: read_mime,
-                    data,
-                },
-            ) => {
-                chunks.push(data.clone());
-                mime.get_or_insert_with(|| read_mime.clone());
-                self.state = State::Reading {
-                    password,
-                    mime,
-                    chunks,
-                };
-                Transition::Chunk {
-                    mime: read_mime,
-                    bytes: data,
-                }
-            }
-
-            (State::AwaitingChoice { password, offered }, Packet::Done { password: done_pw })
-                if done_pw == password =>
-            {
-                self.state = State::Reading {
-                    password: password.clone(),
-                    mime: None,
-                    chunks: Vec::new(),
-                };
-                Transition::Offered {
-                    password,
-                    mimes: offered,
-                }
-            }
-            (
-                State::Reading {
-                    password,
-                    mime,
-                    chunks,
-                },
-                Packet::Done { password: done_pw },
-            ) if done_pw == password => {
-                let bytes = chunks.concat();
-                self.state = State::Done;
-                Transition::Done {
-                    mime: mime.unwrap_or_default(),
-                    bytes,
-                }
-            }
-            (state @ State::Idle, Packet::Done { .. })
-            | (state @ State::Done, Packet::Done { .. })
-            | (state @ State::AwaitingChoice { .. }, Packet::Done { .. })
-            | (state @ State::Reading { .. }, Packet::Done { .. }) => {
-                self.state = state;
-                Transition::Ignored
-            }
-        }
-    }
-}
-
-impl Default for PasteController {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Packet {
-    Ok { password: Vec<u8> },
-    Data { mime: String, data: Vec<u8> },
-    Done { password: Vec<u8> },
-}
-
-fn parse_packet(bytes: &[u8]) -> Result<Packet, PasteError> {
-    let (header, data) = match bytes.iter().position(|&b| b == b';') {
-        Some(i) => (&bytes[..i], &bytes[i + 1..]),
-        None => (bytes, &[][..]),
-    };
-    let mut status = None;
-    let mut pw = None;
-    let mut mime = None;
-    for field in header.split(|&b| b == b':') {
-        let (key, value) = match field.iter().position(|&b| b == b'=') {
-            Some(i) => (&field[..i], &field[i + 1..]),
-            None => return Err(PasteError::Malformed("field without '='")),
+impl<'a> Packet<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Option<Self>, PasteError> {
+        let mut parts = bytes.splitn(2, |&b| b == b';');
+        let header = parts.next().ok_or(PasteError::Malformed)?;
+        let header = std::str::from_utf8(header).map_err(|_| PasteError::Malformed)?;
+        let mut packet = Self {
+            data: parts.next().unwrap_or_default(),
+            ..Self::default()
         };
-        match key {
-            b"type" => {
-                if value != b"read" {
-                    return Err(PasteError::NotPaste);
-                }
+        let mut kind = None;
+        for field in header.split(':') {
+            let (key, value) = field.split_once('=').ok_or(PasteError::Malformed)?;
+            let slot = match key {
+                "type" => &mut kind,
+                "status" => &mut packet.status,
+                "id" => &mut packet.id,
+                "pw" => &mut packet.password,
+                "loc" => &mut packet.location,
+                "mime" => &mut packet.mime,
+                _ => continue,
+            };
+            if slot.replace(value).is_some() {
+                return Err(PasteError::Malformed);
             }
-            b"status" => status = Some(value),
-            b"pw" => pw = Some(value),
-            b"mime" => mime = Some(value),
-            _ => return Err(PasteError::Malformed("unknown field")),
+        }
+        match kind {
+            Some("read") => Ok(Some(packet)),
+            Some(_) => Ok(None),
+            None => Err(PasteError::Malformed),
         }
     }
-    match status.ok_or(PasteError::Malformed("missing status"))? {
-        b"OK" => Ok(Packet::Ok {
-            password: b64_decode(pw.ok_or(PasteError::Malformed("OK without pw"))?)?,
-        }),
-        b"DATA" => Ok(Packet::Data {
-            mime: b64_decode(mime.ok_or(PasteError::Malformed("DATA without mime"))?).and_then(
-                |raw| String::from_utf8(raw).map_err(|_| PasteError::Malformed("mime not UTF-8")),
-            )?,
-            data: b64_decode(data)?,
-        }),
-        b"DONE" => Ok(Packet::Done {
-            password: b64_decode(pw.ok_or(PasteError::Malformed("DONE without pw"))?)?,
-        }),
-        _ => Err(PasteError::Malformed("unknown status")),
-    }
-}
 
-pub fn read_request(password: &[u8], mime: &str, name: &str) -> String {
-    let mut out = String::from("\x1b]5522;type=read:pw=");
-    out.push_str(&b64_encode(password));
-    if !name.is_empty() {
-        out.push_str(":name=");
-        out.push_str(&b64_encode(name.as_bytes()));
-    }
-    out.push(';');
-    out.push_str(&b64_encode(mime.as_bytes()));
-    out.push_str("\x1b\\");
-    out
-}
-
-pub fn choose_mime(offered: &[String]) -> Option<String> {
-    MIME_PRIORITY
-        .iter()
-        .find(|preferred| offered.iter().any(|m| m == *preferred))
-        .map(|m| m.to_string())
-}
-
-pub fn should_collapse_text(text: &str) -> bool {
-    text.split('\n').count() > PASTE_MAX_LINES || text.chars().count() > PASTE_MAX_CHARS
-}
-
-pub fn decode_image_dim(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
-    match mime {
-        "image/png" => png_dim(bytes),
-        "image/gif" => gif_dim(bytes),
-        "image/jpeg" => jpeg_dim(bytes),
-        "image/webp" => webp_dim(bytes),
-        _ => None,
-    }
-}
-
-fn png_dim(b: &[u8]) -> Option<(u32, u32)> {
-    const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
-    if b.len() < 24 || &b[..8] != SIG || &b[12..16] != b"IHDR" {
-        return None;
-    }
-    Some((
-        u32::from_be_bytes(b[16..20].try_into().ok()?),
-        u32::from_be_bytes(b[20..24].try_into().ok()?),
-    ))
-}
-
-fn gif_dim(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 10 || &b[..4] != b"GIF8" {
-        return None;
-    }
-    Some((
-        u16::from_le_bytes([b[6], b[7]]).into(),
-        u16::from_le_bytes([b[8], b[9]]).into(),
-    ))
-}
-
-fn jpeg_dim(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 4 || &b[..2] != b"\xff\xd8" {
-        return None;
-    }
-    let mut i = 2;
-    while i + 1 < b.len() {
-        if b[i] != 0xff {
-            return None;
+    fn frame(&self) -> Result<Frame<'a>, PasteError> {
+        if self.id.is_some() && self.password.is_some() {
+            return Err(PasteError::Malformed);
         }
-        let marker = b[i + 1];
-        if (0xd0..=0xd9).contains(&marker) || marker == 0x01 {
-            i += 2;
-            continue;
+        match (self.status, self.location, self.mime, self.data) {
+            (Some("OK"), None, None, []) => Ok(Frame::Ok { primary: false }),
+            (Some("OK"), Some("primary"), None, []) => Ok(Frame::Ok { primary: true }),
+            (Some("DATA"), None, Some(mime), data) => Ok(Frame::Data(mime, data)),
+            (Some("DONE"), None, None, []) => Ok(Frame::Done),
+            (Some("EPERM" | "EBUSY" | "EIO" | "EINVAL" | "ENOSYS"), ..) => Err(PasteError::Refused),
+            _ => Err(PasteError::Malformed),
         }
-        if i + 4 > b.len() {
-            return None;
-        }
-        let len = usize::from(u16::from_be_bytes([b[i + 2], b[i + 3]]));
-        let is_sof = (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
-        if is_sof {
-            if i + 9 > b.len() {
-                return None;
+    }
+}
+
+fn append(bytes: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<(), PasteError> {
+    if data.len() > (limit - bytes.len()).div_ceil(3) * 4 {
+        return Err(PasteError::TooLarge);
+    }
+    STANDARD
+        .decode_vec(data, bytes)
+        .map_err(|_| PasteError::Base64)?;
+    if bytes.len() > limit {
+        return Err(PasteError::TooLarge);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start_read(c: &mut PasteController, pw: &str, now: Instant) -> Result<String, &'static str> {
+        for frame in ["OK", "DATA:mime=Lg==;dGV4dC9wbGFpbg==", "DONE"] {
+            let packet = format!("type=read:pw={pw}:status={frame}");
+            if let Transition::Read(request) = c.feed_at(packet.as_bytes(), now) {
+                let (_, tail) = request.split_once(":id=").ok_or("missing read ID")?;
+                let (id, _) = tail.split_once(':').ok_or("missing ID delimiter")?;
+                return Ok(id.to_owned());
             }
-            let height = u16::from_be_bytes([b[i + 5], b[i + 6]]);
-            let width = u16::from_be_bytes([b[i + 7], b[i + 8]]);
-            return Some((width.into(), height.into()));
         }
-        if marker == 0xda {
-            return None;
-        }
-        i += 2 + len;
+        Err("no read request")
     }
-    None
-}
 
-fn webp_dim(b: &[u8]) -> Option<(u32, u32)> {
-    if b.len() < 12 || &b[..4] != b"RIFF" || &b[8..12] != b"WEBP" {
-        return None;
+    #[test]
+    fn stalled_read_releases_completed_paste_without_expiring_live_offer(
+    ) -> Result<(), &'static str> {
+        let mut c = PasteController::new();
+        let start = Instant::now();
+        let first = start_read(&mut c, "YQ==", start)?;
+        let second = start_read(&mut c, "Yg==", start)?;
+        for frame in ["OK", "DATA:mime=dGV4dC9wbGFpbg==;Yg==", "DONE"] {
+            let packet = format!("type=read:id={second}:status={frame}");
+            assert_eq!(c.feed_at(packet.as_bytes(), start), Transition::Ignored);
+        }
+        c.feed_at(b"type=read:status=OK:pw=Yw==", start);
+        let later = start + Duration::from_secs(10);
+        c.feed_at(
+            b"type=read:status=DATA:pw=Yw==:mime=Lg==;dGV4dC9wbGFpbg==",
+            later,
+        );
+        c.feed_at(b"type=read:status=OK:id=foreign", later);
+        c.expire_at(start + Duration::from_secs(14));
+        assert_eq!(c.next_ready(), None);
+        let expiry = start + Duration::from_secs(15);
+        c.expire_at(expiry);
+        assert_eq!(
+            c.next_ready(),
+            Some(Transition::Failed(PasteError::Timeout))
+        );
+        assert_eq!(
+            c.next_ready(),
+            Some(Transition::Done {
+                mime: "text/plain".into(),
+                bytes: b"b".to_vec()
+            })
+        );
+        assert_eq!(c.next_ready(), None);
+        let late = format!("type=read:id={first}:status=EPERM");
+        assert_eq!(c.feed_at(late.as_bytes(), expiry), Transition::Ignored);
+        assert!(matches!(
+            c.feed_at(b"type=read:status=DONE:pw=Yw==", expiry),
+            Transition::Read(_)
+        ));
+        Ok(())
     }
-    match &b[12..16] {
-        b"VP8X" if b.len() >= 30 => {
-            let width = u32::from_le_bytes([b[24], b[25], b[26], 0]) + 1;
-            let height = u32::from_le_bytes([b[27], b[28], b[29], 0]) + 1;
-            Some((width, height))
-        }
-        b"VP8 " if b.len() >= 30 => {
-            if b[23..26] != [0x9d, 0x01, 0x2a] {
-                return None;
-            }
-            let width = u16::from_le_bytes([b[26], b[27]]) & 0x3fff;
-            let height = u16::from_le_bytes([b[28], b[29]]) & 0x3fff;
-            Some((width.into(), height.into()))
-        }
-        b"VP8L" if b.len() >= 25 => {
-            if b[20] != 0x2f {
-                return None;
-            }
-            let bits = u32::from_le_bytes([b[21], b[22], b[23], b[24]]);
-            let width = (bits & 0x3fff) + 1;
-            let height = ((bits >> 14) & 0x3fff) + 1;
-            Some((width, height))
-        }
-        _ => None,
-    }
-}
 
-fn listing_lines(data: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(data)
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect()
-}
-
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-pub fn b64_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &b)| acc | (u32::from(b) << (16 - 8 * i)));
-        out.push(B64_ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(B64_ALPHABET[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(B64_ALPHABET[(n >> 6) as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_ALPHABET[n as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
+    #[test]
+    fn stale_offer_behind_active_read_expires_in_place() -> Result<(), &'static str> {
+        let mut c = PasteController::new();
+        let start = Instant::now();
+        let first = start_read(&mut c, "YQ==", start)?;
+        c.feed_at(b"type=read:status=OK:pw=Yg==", start);
+        let later = start + Duration::from_secs(10);
+        let ok = format!("type=read:id={first}:status=OK");
+        c.feed_at(ok.as_bytes(), later);
+        c.feed_at(b"type=read:status=DATA:pw=Yg==:mime=Lg==;", later);
+        let expiry = start + Duration::from_secs(15);
+        c.expire_at(expiry);
+        assert_eq!(c.next_ready(), None);
+        let done = format!("type=read:id={first}:status=DONE");
+        assert_eq!(
+            c.feed_at(done.as_bytes(), expiry),
+            Transition::Failed(PasteError::Empty)
+        );
+        assert_eq!(c.timeout(), None);
+        assert_eq!(
+            c.next_ready(),
+            Some(Transition::Failed(PasteError::Timeout))
+        );
+        assert!(!c.is_reading());
+        Ok(())
     }
-    out
-}
-
-pub fn b64_decode(input: &[u8]) -> Result<Vec<u8>, PasteError> {
-    let mut vals = Vec::with_capacity(input.len());
-    let mut pad = 0;
-    for &b in input {
-        if b == b'=' {
-            pad += 1;
-        } else {
-            if pad > 0 {
-                return Err(PasteError::Base64);
-            }
-            vals.push(
-                B64_ALPHABET
-                    .iter()
-                    .position(|&c| c == b)
-                    .ok_or(PasteError::Base64)? as u32,
-            );
-        }
-    }
-    if vals.len() % 4 == 1 {
-        return Err(PasteError::Base64);
-    }
-    let mut out = Vec::with_capacity(vals.len() / 4 * 3 + vals.len() % 4);
-    for chunk in vals.chunks(4) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |acc, (i, &v)| acc | (v << (18 - 6 * i)));
-        out.push((n >> 16) as u8);
-        if chunk.len() > 2 {
-            out.push((n >> 8) as u8);
-        }
-        if chunk.len() > 3 {
-            out.push(n as u8);
-        }
-    }
-    Ok(out)
 }

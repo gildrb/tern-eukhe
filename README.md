@@ -1,38 +1,34 @@
 # eukhe-tern
 
-A Tern Surface Protocol native chat frontend for [Eukhe](https://github.com/gildrb/eukhe), written in Rust.
+`eukhe-tern` is a native [Tern](https://stencil.so/tern) interface for [Eukhe](https://github.com/gildrb/eukhe), a coding agent and embeddable runtime with built-in mutation testing.
 
-Eukhe runs as a backend over `eukhe --mode rpc` (stdio JSONL); eukhe-tern renders the transcript, tool cards, composer, context bar and pickers as native Tern nodes (`message`, `tool`, `md`, `editor`, `status`, `overlay`). Inside Tern, `eukhe` hands interactive sessions to `eukhe-tern` automatically; when Tern does not answer the Surface Protocol handshake, it falls back to Eukhe's terminal UI. Run directly outside Tern, it prints a diagnostic and exits.
+Tern renders the editor, transcript, image previews, tool results and model picker. Eukhe runs the session, calls the model and executes tools. The two processes communicate over `eukhe --mode rpc`.
 
 ## Install
 
-Install Eukhe first, then Tern, then eukhe-tern.
+The frontend runs on the same host as Eukhe. Installation from source requires Rust 1.88 or later.
 
 ```sh
-# 1. Eukhe (macOS Apple Silicon; Linux x64 and arm64)
 curl -fsSL https://eukhe.com/install | sh
-
-# 2. Tern (macOS and Linux)
 curl -fsSL https://stencil.so/tern.sh | sh
-
-# 3. eukhe-tern (needs Rust 1.85+)
 cargo install --git https://github.com/gildrb/tern-eukhe --locked
 ```
 
-From a checkout, run `cargo install --path . --locked` in the repository. `eukhe` must be on `PATH`, or set `EUKHE_BIN`; `EUKHE_TERN_BIN` overrides the frontend binary the `eukhe` handoff starts.
+For a local checkout, `cargo install --path . --locked` builds the same binary. `EUKHE_BIN` selects the backend if `eukhe` is not on `PATH`.
 
 ## Use
 
-Inside a Tern pane:
+Inside a Tern pane, `eukhe` opens the native interface when it detects Tern and finds `eukhe-tern` on `PATH`. `EUKHE_TERN_BIN` overrides the frontend path. `TERN_TSP=0 eukhe` runs the terminal interface instead.
 
 ```sh
-eukhe                       # opens this frontend when the Eukhe build supports the handoff
 eukhe-tern                  # new session
-eukhe-tern --resume <id>    # resume a session
+eukhe-tern --resume <id>    # reopen a session in this workspace
 eukhe-tern --no-session     # in-memory session
 ```
 
-Arguments are passed to `eukhe --mode rpc`. `TERN_TSP=0 eukhe` keeps Eukhe's terminal UI. Clicking the composer's directory chip opens Tern's directory picker and moves the session there; durable sessions reopen with the new working directory, while `--no-session` starts a fresh one.
+`--resume` without a selector opens Eukhe’s interactive session browser. An ID from another workspace starts a fork here. A full session path reopens the saved session instead.
+
+The directory control opens Tern's workspace picker. A saved session reopens in the selected directory. An in-memory session starts over there.
 
 <p align="center">
   <img src="docs/screenshots/light-quote.png" width="720" alt="Empty eukhe-tern session in light mode: a centered quote above the composer">
@@ -40,7 +36,7 @@ Arguments are passed to `eukhe --mode rpc`. `TERN_TSP=0 eukhe` keeps Eukhe's ter
   <br><i>The empty session, light and dark.</i>
 </p>
 
-Type a prompt, use `/` for commands and `@` for workspace files. The surface follows Tern's light or dark appearance and takes every color from the active Tern theme.
+`/` opens the command list. `@` searches workspace files. Tool cards group the command, output and status with the reply. A prompt sent while Eukhe is working steers the current turn.
 
 <p align="center">
   <img src="docs/screenshots/light-chat.png" width="720" alt="eukhe-tern chat in light mode: the prompt, one Worked run with a thinking step and Bash tool, the reply and the composer">
@@ -48,20 +44,29 @@ Type a prompt, use `/` for commands and `@` for workspace files. The surface fol
   <br><i>A turn in chat: thinking, Bash tool, reply.</i>
 </p>
 
+## Images and text
+
+Paste a screenshot or drop an image file into the pane. The composer accepts PNG, JPEG, GIF and WebP, with a combined limit of 50 MiB. An image can be sent without a caption. Select a preview to zoom, or use the controls beside it to copy or remove the attachment.
+
+Copying an image uses the clipboard on the machine running `eukhe-tern`: the macOS pasteboard, `wl-copy` on Wayland or `xclip` on X11. It is disabled over SSH. Text copies go through Tern.
+
+Long pastes appear as text attachments. Eukhe receives the original text, not the label. If Eukhe rejects a prompt, the draft and attachments return to the composer.
+
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | `Enter` | Accept completion or picker row, or send |
 | `Tab` | Accept the selected `/` or `@` suggestion; cycle provider scope in the model picker |
-| `Alt+P` | Open the model picker |
+| `Ctrl+P` / `Alt+P` | Open the model picker |
+| `Ctrl+G` / `Ctrl+T` | Inspect context / session usage |
 | `Shift+Tab` | Cycle thinking effort |
 | `Up` / `Down` | Move the picker or completion selection, else history |
 | `Left` / `Right` | Cursor movement; step the thinking slider in the model picker |
 | `Shift+Enter` / `Alt+Enter` / `Ctrl+J` | Newline |
 | `Ctrl+C` | Abort the running turn, or quit when idle |
 | `Ctrl+D` | Quit when the composer is empty |
-| `Esc` | Close completion or overlay, else clear draft |
+| `Esc` | Close completion or overlay, interrupt a turn, or clear the draft |
 | `Home` / `End` | Cursor to line start / end |
 | `Ctrl+U` / `Ctrl+W` | Delete before cursor / delete word |
 | `Ctrl+Z` | Undo draft edits (native Tern undo) |
@@ -70,24 +75,19 @@ In the usage panel, `r` refreshes session stats.
 
 ## Slash commands
 
-- `/model` — model picker anchored above the composer: scoped search, Ctx/Out/$·M columns and the thinking slider (`set_model`, `set_thinking_level`)
-- `/usage` — session usage panel: cost, tokens, cache, context and session facts
-- `/context` — context window panel: model, tokens, remaining, auto-compact and workspace
-- `/new` — start a new session (`new_session`)
-- `/compact` — compact the conversation (`compact`)
-- `/clear` — clear the local transcript
-- `/help` — command reference
-- `/quit` — exit
+`/model` selects the model and reasoning level. `/usage` shows token counts, cache use and cost. `/context` shows the remaining window and workspace. `/compact` asks Eukhe to compact the conversation.
 
-Typing `/` opens a native Tern completion popup anchored at the composer caret, covering Eukhe's built-in slash commands plus the dynamic commands returned by `get_commands` (skills, templates and extensions). `@` opens the workspace file completion. Other slash text and normal prompts go to the Eukhe backend.
+`/clear` clears only the display. `/new` starts a new session. `/help` lists the controls and `/quit` exits. Eukhe also supplies commands from skills and prompt templates.
 
-## Limits
+## Limitations
 
-- One session per frontend process; `/new` replaces the active session.
-- Scheduled and heartbeat commands are not implemented; the in-process RPC backend has no scheduling plane.
-- `/model` does not draw an intelligence or benchmark-speed chart: Eukhe's catalog has no benchmark scores. It lists context window, max output, token price and offered thinking levels; live output tok/s appears in the composer bar while generating.
-- The full Eukhe TUI model hub (roles, scoped models, tiers) is not ported.
-- `/help` lists the built-in command surface; some client-only commands still print help or are forwarded to the RPC backend.
+The interface requires a Tern pane. Native previews require blob support, at most 16 MiB per image and at most 4096 pixels on either side. Larger accepted images appear as file attachments. Image interpretation depends on the selected model.
+
+Each process owns one session. The RPC backend does not provide the daemon's scheduling or heartbeat controls.
+
+## Credits
+
+Built in Rust with [Tern's Surface Protocol SDK](https://docs.rs/tern-sdk) and [Eukhe](https://github.com/gildrb/eukhe).
 
 ## License
 

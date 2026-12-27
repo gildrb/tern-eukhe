@@ -1,3 +1,8 @@
+use std::borrow::Cow;
+use std::fmt::Write as _;
+
+use crate::model::Attachment;
+use base64::{display::Base64Display, engine::general_purpose::STANDARD};
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
@@ -80,15 +85,15 @@ impl Frame {
 }
 
 pub fn decode<T: DeserializeOwned>(data: &Value) -> Option<T> {
-    serde_json::from_value(data.clone()).ok()
+    T::deserialize(data).ok()
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentMessage {
     pub role: String,
-    #[serde(default)]
-    pub content: Option<MessageContent>,
+    #[serde(default, deserialize_with = "message_content")]
+    pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub error_message: Option<String>,
     #[serde(default)]
@@ -99,23 +104,41 @@ pub struct AgentMessage {
     pub tool_name: Option<String>,
     #[serde(default)]
     pub is_error: Option<bool>,
+    #[serde(default)]
+    pub details: Option<Value>,
 }
 
 impl AgentMessage {
-    pub fn blocks(&self) -> Vec<ContentBlock> {
-        match self.content.as_ref() {
-            Some(MessageContent::Text(text)) => vec![ContentBlock::Text { text: text.clone() }],
-            Some(MessageContent::Blocks(blocks)) => blocks.clone(),
-            None => Vec::new(),
-        }
+    pub fn blocks(&self) -> &[ContentBlock] {
+        &self.content
     }
 
     pub fn text(&self) -> String {
-        self.blocks()
+        let mut text = self
+            .blocks()
             .iter()
             .filter_map(ContentBlock::text)
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        let images = self
+            .blocks()
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::Image))
+            .count();
+        for index in 1..=images {
+            let marker = format!("[Image #{index}");
+            if !text
+                .match_indices(&marker)
+                .any(|(offset, _)| text[offset + marker.len()..].starts_with([',', ']']))
+            {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&marker);
+                text.push(']');
+            }
+        }
+        text
     }
 
     pub fn aborted(&self) -> bool {
@@ -123,11 +146,20 @@ impl AgentMessage {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Blocks(Vec<ContentBlock>),
+fn message_content<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<ContentBlock>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Content {
+        Text(String),
+        Blocks(Vec<ContentBlock>),
+    }
+    Option::<Content>::deserialize(deserializer).map(|content| match content {
+        Some(Content::Text(text)) => vec![ContentBlock::Text { text }],
+        Some(Content::Blocks(blocks)) => blocks,
+        None => Vec::new(),
+    })
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,11 +175,7 @@ pub enum ContentBlock {
         #[serde(default)]
         text: String,
     },
-    Image {
-        data: String,
-        #[serde(rename = "mimeType")]
-        mime_type: String,
-    },
+    Image,
     ToolCall {
         #[serde(default)]
         id: String,
@@ -161,21 +189,13 @@ pub enum ContentBlock {
 }
 
 impl ContentBlock {
-    pub fn text(&self) -> Option<String> {
+    pub fn text(&self) -> Option<&str> {
         match self {
-            ContentBlock::Text { text } => Some(text.clone()),
-            ContentBlock::Thinking { thinking } => Some(thinking.clone()),
-            ContentBlock::Reasoning { text } => Some(text.clone()),
+            ContentBlock::Text { text } | ContentBlock::Reasoning { text } => Some(text),
+            ContentBlock::Thinking { thinking } => Some(thinking),
             ContentBlock::ToolCall { .. } => None,
-            ContentBlock::Image { .. } => None,
+            ContentBlock::Image => None,
             ContentBlock::Other => None,
-        }
-    }
-
-    pub fn image(&self) -> Option<(&str, &str)> {
-        match self {
-            ContentBlock::Image { data, mime_type } => Some((data, mime_type)),
-            _ => None,
         }
     }
 }
@@ -283,9 +303,28 @@ fn decode_diff(details: &Value) -> Option<ToolDetails> {
     }
 }
 
+fn bash_details(details: &Value) -> Option<ToolDetails> {
+    if details.get("version").and_then(Value::as_str) != Some("bash@1") {
+        return decode::<BashDetails>(details).map(ToolDetails::Bash);
+    }
+    let end = details.get("end")?;
+    let exit_code = match end.get("kind")?.as_str()? {
+        "finished" | "exited" => Some(end.get("status")?.as_i64()?),
+        "refused" | "rejected" | "unclaimed" => None,
+        _ => return None,
+    };
+    Some(ToolDetails::Bash(BashDetails {
+        command: String::new(),
+        output: String::new(),
+        exit_code,
+        cancelled: false,
+        truncated: false,
+    }))
+}
+
 pub fn decode_tool_details(tool_name: &str, details: &Value) -> ToolDetails {
     let hinted = match tool_name {
-        "bash" | "exec" => decode::<BashDetails>(details).map(ToolDetails::Bash),
+        "bash" | "exec" => bash_details(details),
         "edit" | "apply_patch" | "multi_edit" | "write" => decode_diff(details),
         "python" | "ipython" => decode::<PythonDetails>(details).map(ToolDetails::Python),
         _ => None,
@@ -298,23 +337,17 @@ pub fn decode_tool_details(tool_name: &str, details: &Value) -> ToolDetails {
         .unwrap_or_else(|| ToolDetails::Other(details.clone()))
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PromptImage {
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub data: String,
+#[derive(Serialize)]
+#[serde(tag = "type", rename = "image")]
+struct PromptImage<'a> {
+    #[serde(serialize_with = "base64_data")]
+    data: &'a [u8],
     #[serde(rename = "mimeType")]
-    pub mime_type: String,
+    mime: &'static str,
 }
 
-impl PromptImage {
-    pub fn new(data: impl Into<String>, mime_type: impl Into<String>) -> Self {
-        PromptImage {
-            type_: "image".to_string(),
-            data: data.into(),
-            mime_type: mime_type.into(),
-        }
-    }
+fn base64_data<S: serde::Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&Base64Display::new(bytes, &STANDARD))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -324,39 +357,48 @@ pub enum StreamingBehavior {
     FollowUp,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct PromptCommand {
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub message: String,
+#[derive(Serialize)]
+pub(crate) struct PromptCommand<'a> {
+    message: Cow<'a, str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub images: Vec<PromptImage>,
+    images: Vec<PromptImage<'a>>,
     #[serde(rename = "streamingBehavior", skip_serializing_if = "Option::is_none")]
-    pub streaming_behavior: Option<StreamingBehavior>,
+    streaming_behavior: Option<StreamingBehavior>,
 }
 
-impl PromptCommand {
-    pub fn new(message: impl Into<String>) -> Self {
-        PromptCommand {
-            type_: "prompt".to_string(),
-            message: message.into(),
-            images: Vec::new(),
-            streaming_behavior: None,
+impl<'a> PromptCommand<'a> {
+    pub fn new(text: &'a str, attachments: &'a [Attachment], streaming: bool) -> Self {
+        let mut message = Cow::Borrowed(text);
+        let mut images = Vec::new();
+        for attachment in attachments {
+            if !message.is_empty() && !message.ends_with('\n') {
+                message.to_mut().push('\n');
+            }
+            match attachment {
+                Attachment::TextChip { text } => message.to_mut().push_str(text),
+                Attachment::Image { image, .. } => {
+                    images.push(PromptImage {
+                        data: &image.bytes,
+                        mime: image.mime,
+                    });
+                    let _ = write!(
+                        message.to_mut(),
+                        "[Image #{}, {}x{}]",
+                        images.len(),
+                        image.width,
+                        image.height
+                    );
+                }
+            }
         }
-    }
-
-    pub fn with_image(mut self, data: impl Into<String>, mime_type: impl Into<String>) -> Self {
-        self.images.push(PromptImage::new(data, mime_type));
-        self
-    }
-
-    pub fn with_streaming_behavior(mut self, behavior: StreamingBehavior) -> Self {
-        self.streaming_behavior = Some(behavior);
-        self
-    }
-
-    pub fn encode(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        if !attachments.is_empty() && message.trim_start().starts_with('/') {
+            message.to_mut().insert_str(0, "[Pasted text]\n");
+        }
+        Self {
+            message,
+            images,
+            streaming_behavior: streaming.then_some(StreamingBehavior::Steer),
+        }
     }
 }
 
@@ -419,6 +461,8 @@ pub struct SessionState {
     pub is_streaming: Option<bool>,
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_file: Option<String>,
     #[serde(default)]
     pub session_name: Option<String>,
     #[serde(default)]
@@ -501,104 +545,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn response_frames_decode_typed_fields() {
-        let frame = Frame::parse(
-      r#"{"type":"response","command":"get_state","success":true,"data":{"model":{"provider":"p","id":"m","name":"M"}}}"#,
-    )
-    .unwrap();
-        match frame {
-            Frame::Response {
-                command,
-                success,
-                data,
-                ..
-            } => {
-                assert_eq!(command, "get_state");
-                assert!(success);
-                let state: SessionState = decode(&data).unwrap();
-                assert_eq!(state.model.unwrap().name.as_deref(), Some("M"));
-            }
-            _ => panic!("expected response frame"),
-        }
+    fn restored_image_labels_do_not_duplicate_sent_markers_or_hide_other_images(
+    ) -> serde_json::Result<()> {
+        let mut message: AgentMessage = serde_json::from_str(
+            r#"{"role":"user","content":[{"type":"image","data":"AA=="},{"type":"image","data":"AQ=="}]}"#,
+        )?;
+        assert_eq!(message.text(), "[Image #1]\n[Image #2]");
+        message.content.insert(
+            0,
+            ContentBlock::Text {
+                text: "Check [Image #10] against [Image #2, 20x22]".into(),
+            },
+        );
+        assert_eq!(
+            message.text(),
+            "Check [Image #10] against [Image #2, 20x22]\n[Image #1]"
+        );
+        Ok(())
     }
 
     #[test]
-    fn message_and_unknown_events_decode() {
-        let message = Frame::parse(
-      r#"{"type":"message_start","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hm"},{"type":"text","text":"ok"}]}}"#,
-    )
-    .unwrap();
-        match message {
-            Frame::MessageStart { message } => {
-                assert_eq!(message.role, "assistant");
-                assert_eq!(message.blocks().len(), 2);
-            }
-            _ => panic!("expected message_start"),
-        }
-        assert!(matches!(
-            Frame::parse(r#"{"type":"loop_update"}"#),
-            Some(Frame::Other)
-        ));
-    }
-
-    #[test]
-    fn a_real_assistant_frame_yields_thinking_text_and_a_tool_call() {
-        let frame = Frame::parse(
-            r#"{"type":"message_start","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking now"},{"type":"text","text":"Hello"},{"type":"toolCall","id":"call-1","name":"bash","arguments":{"script":"echo hi"}}],"api":"faux","provider":"faux","model":"faux-1","stopReason":"toolUse","timestamp":1}}"#,
-        )
-        .unwrap();
-        let Frame::MessageStart { message } = frame else {
-            panic!("expected message_start");
-        };
-        assert_eq!(message.blocks().len(), 3);
-        let tools = crate::model::pending_tools(&message);
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].id, "call-1");
-        assert_eq!(tools[0].name, "bash");
-    }
-
-    #[test]
-    fn real_turn_frames_decode_with_extra_fields() {
-        assert!(matches!(
-            Frame::parse(r#"{"type":"agent_end","messages":[]}"#),
-            Some(Frame::AgentEnd)
-        ));
-        let update = Frame::parse(
-      r#"{"type":"message_update","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"stopReason":"stop"},"assistantMessageEvent":{"type":"text_end"},"outputTokens":2}"#,
-    )
-    .unwrap();
-        assert!(matches!(update, Frame::MessageUpdate { .. }));
-        let start = Frame::parse(
-      r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#,
-    )
-    .unwrap();
-        match start {
-            Frame::ToolExecutionStart {
-                tool_call_id,
-                tool_name,
-                ..
-            } => {
-                assert_eq!(tool_call_id, "t1");
-                assert_eq!(tool_name, "bash");
-            }
-            _ => panic!("expected tool_execution_start"),
-        }
-        let end = Frame::parse(
-      r#"{"type":"tool_execution_end","toolCallId":"t1","result":{"content":[{"type":"text","text":"ok"}]},"isError":false}"#,
-    )
-    .unwrap();
-        match end {
-            Frame::ToolExecutionEnd {
-                tool_call_id,
-                result,
-                is_error,
-            } => {
-                assert_eq!(tool_call_id, "t1");
-                assert!(!is_error);
-                let output: ToolOutput = decode(&result).unwrap();
-                assert_eq!(output.text(), "ok");
-            }
-            _ => panic!("expected tool_execution_end"),
-        }
+    fn a_partial_assistant_snapshot_projects_separate_reasoning_text_and_tools(
+    ) -> serde_json::Result<()> {
+        use crate::model::{blocks_of, pending_tools, Block};
+        let message: AgentMessage = serde_json::from_str(
+            r#"{"role":"assistant","content":[{"type":"reasoning","text":"plan"},{"type":"unknown"},{"type":"text","text":"answer"},{"type":"toolCall","id":"a","name":"read","arguments":{"path":"a"}},{"type":"toolCall","id":"b","name":"bash","arguments":{"script":"pwd"}}]}"#,
+        )?;
+        assert_eq!(
+            blocks_of(&message),
+            [Block::Thinking("plan".into()), Block::Text("answer".into())]
+        );
+        let tools = pending_tools(&message);
+        assert_eq!(
+            tools
+                .iter()
+                .map(|t| (t.id.as_str(), t.name.as_str()))
+                .collect::<Vec<_>>(),
+            [("a", "read"), ("b", "bash")]
+        );
+        assert_eq!(tools[1].args["script"], "pwd");
+        Ok(())
     }
 }

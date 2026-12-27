@@ -1,5 +1,6 @@
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::protocol::CommandInfo;
 
@@ -50,195 +51,68 @@ pub struct CommandSpec {
 
 pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
-        name: "settings",
-        description: "Open settings menu",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
         name: "model",
-        description: "Set the model of each role (opens the model hub)",
-        argument: Some("[role|--all]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "scoped-models",
-        description: "Choose the models Ctrl+P steps through",
+        description: "Choose a model",
         argument: None,
-        aliases: &["scoped"],
-    },
-    CommandSpec {
-        name: "models",
-        description:
-            "Open the model hub; /models refresh adds the models the signed-in providers offer now",
-        argument: Some("[refresh]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "memory",
-        description: "Browse the chat memory as a dated, expandable tree",
-        argument: Some("[view|model]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "effort",
-        description: "Select reasoning/thinking level",
-        argument: Some("[level]"),
-        aliases: &["thinking"],
-    },
-    CommandSpec {
-        name: "fast",
-        description: "Toggle OpenAI Fast mode",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "tier",
-        description: "Show or set the service tier",
-        argument: Some("[default|flex|priority|auto]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "export",
-        description: "Export session (HTML default, or specify path: .html/.jsonl)",
-        argument: Some("[path]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "import",
-        description: "Import and resume a session from a JSONL file",
-        argument: Some("<path.jsonl>"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "copy",
-        description: "Copy last agent message to clipboard",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "btw",
-        description: "Ask a side question without adding it to the session",
-        argument: Some("<question>"),
-        aliases: &["side"],
-    },
-    CommandSpec {
-        name: "name",
-        description: "Set or show the session display name",
-        argument: Some("[name]"),
-        aliases: &["rename"],
-    },
-    CommandSpec {
-        name: "session",
-        description: "Show session info",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "system-prompt",
-        description: "Show the exact system prompt sent to the model",
-        argument: None,
-        aliases: &["system"],
-    },
-    CommandSpec {
-        name: "logs",
-        description: "Show where daemon and client logs are saved",
-        argument: None,
-        aliases: &[],
+        aliases: &["models"],
     },
     CommandSpec {
         name: "context",
-        description: "Show token, cost, and context usage",
-        argument: None,
-        aliases: &["usage"],
-    },
-    CommandSpec {
-        name: "budget",
-        description: "Show, set or add to this session's budget",
-        argument: Some("[on|off|set|add|audit]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "changelog",
-        description: "Show changelog entries",
+        description: "Show session context",
         argument: None,
         aliases: &[],
     },
     CommandSpec {
-        name: "hotkeys",
-        description: "Show all keyboard shortcuts",
-        argument: None,
-        aliases: &["keys"],
-    },
-    CommandSpec {
-        name: "fork",
-        description: "Create a new fork from a previous user message",
+        name: "usage",
+        description: "Show token usage and cost",
         argument: None,
         aliases: &[],
     },
     CommandSpec {
-        name: "clone",
-        description: "Duplicate the current session at the current position",
+        name: "help",
+        description: "Show commands and keyboard shortcuts",
         argument: None,
-        aliases: &[],
+        aliases: &["keys", "hotkeys"],
     },
     CommandSpec {
-        name: "tree",
-        description: "Navigate session tree (switch branches)",
+        name: "clear",
+        description: "Clear the display without starting a new session",
         argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "login",
-        description: "Configure provider authentication",
-        argument: Some("[provider]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "logout",
-        description: "Remove provider authentication",
-        argument: Some("[provider [n|identity]]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "accounts",
-        description: "List each provider's stored accounts and usage limits",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "mcp",
-        description: "Open the MCP connections menu",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "plugins",
-        description: "Browse and connect external services",
-        argument: Some("[search]"),
         aliases: &[],
     },
     CommandSpec {
         name: "new",
         description: "Start a new session",
-        argument: Some("[--name \"session name\" --] [prompt]"),
-        aliases: &["clear"],
-    },
-    CommandSpec {
-        name: "compact",
-        description: "Compact the session context",
-        argument: Some("[instructions]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "refine",
-        description: "Refine continual harness notes, skills, subagents, and memory",
         argument: None,
         aliases: &[],
     },
     CommandSpec {
+        name: "compact",
+        description: "Compact the session context",
+        argument: None,
+        aliases: &[],
+    },
+    CommandSpec {
+        name: "thinking",
+        description: "Change the reasoning level",
+        argument: Some("[level]"),
+        aliases: &["effort"],
+    },
+    CommandSpec {
+        name: "quit",
+        description: "Quit Eukhe",
+        argument: None,
+        aliases: &["exit"],
+    },
+    CommandSpec {
+        name: "refine",
+        description: "Refine notes, skills and memory",
+        argument: Some("[--global] [instructions|rollback <id>]"),
+        aliases: &[],
+    },
+    CommandSpec {
         name: "rules",
-        description: "Turn a complaint into a project rule (--global: all projects)",
+        description: "Turn a complaint into a rule",
         argument: Some("[--global] <complaint>"),
         aliases: &[],
     },
@@ -246,7 +120,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "auto",
         description: "Toggle autonomous mode, or start it on a task",
         argument: Some("[on|off|status|<task>]"),
-        aliases: &["autonomous", "goal"],
+        aliases: &["autonomous"],
     },
     CommandSpec {
         name: "accept",
@@ -256,7 +130,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "remind",
-        description: "Put a reminder on the Director stack",
+        description: "Add a reminder for the next continuation",
         argument: Some("<text>"),
         aliases: &[],
     },
@@ -274,8 +148,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "loop",
-        description: "Toggle loop mode: resend the prompt after every turn",
-        argument: Some("[count|duration] [condition] [prompt]"),
+        description: "Repeat a prompt after each turn",
+        argument: Some("[count|duration] [prompt]"),
         aliases: &[],
     },
     CommandSpec {
@@ -283,120 +157,6 @@ pub const COMMANDS: &[CommandSpec] = &[
         description: "Run an autonomous experiment loop toward a goal",
         argument: Some("<goal>|off|status|clear"),
         aliases: &["research"],
-    },
-    CommandSpec {
-        name: "workflows",
-        description: "Show this session's dynamic workflow runs",
-        argument: Some("[size]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "rlm-max-depth",
-        description: "Set/view the per-chat persistent RLM max depth",
-        argument: Some("[<int> [--global]]"),
-        aliases: &["depth"],
-    },
-    CommandSpec {
-        name: "set",
-        description: "Set a console variable for this session",
-        argument: Some("[--global] <id> <value>"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "toggle",
-        description: "Flip a boolean console variable for this session",
-        argument: Some("<id>"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "alias",
-        description: "Define a console alias for this session",
-        argument: Some("<name> \"<commands>\""),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "cvar",
-        description: "List the console variables, or save this session's to its agent cfg",
-        argument: Some("[save]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "heartbeat",
-        description: "Set or view a persistent heartbeat",
-        argument: Some("[status|pause|resume|stop|<instruction>]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "heartbeats",
-        description: "View and manage all user and agent heartbeats",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "agents",
-        description: "List this session's agents",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "factory",
-        description: "Show or set the agent factory opt-in gate",
-        argument: Some("[on|off|status]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "pause",
-        description: "Pause this session's worker",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "resume",
-        description: "Resume the paused worker, or resume a session by id or path",
-        argument: Some("[id|path]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "effects",
-        description: "List or correct irreversible effects",
-        argument: Some("[ran|not-run <id>]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "undo",
-        description: "Restore the workspace to the start of the last prompt",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "diff",
-        description: "Show what changed since the last prompt started",
-        argument: Some("[all]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "reload",
-        description: "Reload keybindings, skills, prompts, and themes",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "speed",
-        description: "Toggle footer readout of model output tok/sec",
-        argument: Some("[on|off]"),
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "restart",
-        description: "Restart Eukhe on the installed version",
-        argument: None,
-        aliases: &[],
-    },
-    CommandSpec {
-        name: "quit",
-        description: "Quit Eukhe",
-        argument: None,
-        aliases: &[],
     },
 ];
 
@@ -406,190 +166,223 @@ pub fn suggestions(
     dynamic_commands: &[CommandInfo],
     files: &[String],
 ) -> Option<CompletionState> {
-    let chars: Vec<char> = text.chars().collect();
-    if cursor > chars.len() {
-        return None;
-    }
-    let start = chars[..cursor]
-        .iter()
-        .rposition(|character| character.is_whitespace())
-        .map_or(0, |index| index + 1);
-    let prefix: String = chars[start..cursor].iter().collect();
-    if let Some(query) = prefix.strip_prefix('/') {
-        if !query.contains('/') {
-            let items = command_items(query, dynamic_commands);
-            return non_empty(query, start, cursor, items);
+    let mut chars = text.char_indices();
+    chars.nth(cursor.checked_sub(1)?)?;
+    let token = text[..chars.offset()].rsplit(char::is_whitespace).next()?;
+    let (query, items) = match token.as_bytes().first()? {
+        b'/' if !token[1..].contains('/') => {
+            let query = &token[1..];
+            (query, command_items(query, dynamic_commands)?)
         }
-    }
-    if let Some(query) = prefix.strip_prefix('@') {
-        if !query.contains('@') {
-            let items = file_items(query, files);
-            return non_empty(query, start, cursor, items);
+        b'@' if !token[1..].contains('@') => {
+            let query = &token[1..];
+            (query, file_items(query, files))
         }
-    }
-    None
-}
-
-fn non_empty(
-    prefix: &str,
-    start: usize,
-    end: usize,
-    items: Vec<CompletionItem>,
-) -> Option<CompletionState> {
-    if items.is_empty() {
-        return None;
-    }
-    Some(CompletionState {
-        prefix: prefix.to_string(),
-        start,
-        end,
+        _ => return None,
+    };
+    (!items.is_empty()).then(|| CompletionState {
+        prefix: query.to_owned(),
+        start: cursor - token.chars().count(),
+        end: cursor,
         items,
         selected: 0,
     })
 }
 
-fn command_items(query: &str, dynamic: &[CommandInfo]) -> Vec<CompletionItem> {
-    let mut ranked: Vec<(u32, usize, CompletionItem)> = Vec::new();
-    let mut order = 0usize;
-    for command in COMMANDS {
-        order += 1;
-        if let Some(score) = match_score(query, command.name) {
-            ranked.push((
-                score,
-                order,
-                CompletionItem {
-                    value: command.name.to_string(),
-                    label: command.name.to_string(),
-                    detail: format_command_detail(command.description, command.argument),
-                    insert: format!("/{} ", command.name),
-                    kind: CompletionKind::Command,
-                },
-            ));
-        }
-        for alias in command.aliases {
-            if let Some(score) = match_score(query, alias) {
-                ranked.push((
-                    score + 4,
-                    order,
-                    CompletionItem {
-                        value: (*alias).to_string(),
-                        label: (*alias).to_string(),
-                        detail: format!("alias for /{} · {}", command.name, command.description),
-                        insert: format!("/{} ", alias),
-                        kind: CompletionKind::Command,
-                    },
-                ));
+enum Source<'a> {
+    Command(&'static CommandSpec),
+    Alias(&'static CommandSpec),
+    Dynamic(&'a CommandInfo),
+    File,
+}
+
+impl Source<'_> {
+    fn item(self, name: &str) -> CompletionItem {
+        let (kind, marker, detail) = match self {
+            Self::Command(command) => {
+                let detail = match command.argument {
+                    Some(argument) => format!("{}  {argument}", command.description),
+                    None => command.description.to_owned(),
+                };
+                (CompletionKind::Command, '/', detail)
             }
+            Self::Alias(command) => (
+                CompletionKind::Command,
+                '/',
+                format!("Alias for /{}: {}", command.name, command.description),
+            ),
+            Self::Dynamic(command) => {
+                let description = command.description.as_deref().unwrap_or_default();
+                let detail = match command.source.as_deref() {
+                    Some(source) if !source.is_empty() => format!("[{source}] {description}"),
+                    _ => description.to_owned(),
+                };
+                (CompletionKind::Command, '/', detail)
+            }
+            Self::File => (CompletionKind::File, '@', "file".to_owned()),
+        };
+        CompletionItem {
+            value: name.to_owned(),
+            label: name.to_owned(),
+            detail,
+            insert: format!("{marker}{name} "),
+            kind,
         }
     }
-    for command in dynamic {
-        order += 1;
-        let name = command.name.as_str();
-        if name.is_empty() {
+}
+
+fn command_items(query: &str, dynamic: &[CommandInfo]) -> Option<Vec<CompletionItem>> {
+    let builtins = COMMANDS.iter().flat_map(|command| {
+        std::iter::once((command.name, Source::Command(command))).chain(
+            command
+                .aliases
+                .iter()
+                .map(move |&name| (name, Source::Alias(command))),
+        )
+    });
+    let extra = dynamic
+        .iter()
+        .filter(|command| !command.name.is_empty())
+        .map(|command| (command.name.as_str(), Source::Dynamic(command)));
+    let mut ranked = Ranked::new(query, 80);
+    for (name, source) in builtins.chain(extra) {
+        if query == name {
+            return None;
+        }
+        if ranked.full_of_prefixes()
+            && !matches!(
+                ranked.matches.last().map(|m| &m.source),
+                Some(Source::Alias(_))
+            )
+        {
             continue;
         }
-        if let Some(score) = match_score(query, name) {
-            let description = command.description.clone().unwrap_or_default();
-            let detail = match command.source.as_deref() {
-                Some(source) if !source.is_empty() => format!("[{source}] {description}"),
-                _ => description,
-            };
-            ranked.push((
-                score + 1,
-                order,
-                CompletionItem {
-                    value: name.to_string(),
-                    label: name.to_string(),
-                    detail,
-                    insert: format!("/{name} "),
-                    kind: CompletionKind::Command,
-                },
-            ));
-        }
+        ranked.consider(name, source);
     }
-    ranked.sort_by_key(|(score, order, _)| (*score, *order));
-    ranked
-        .into_iter()
-        .map(|(_, _, item)| item)
-        .take(80)
-        .collect()
+    Some(ranked.items())
 }
 
 fn file_items(query: &str, files: &[String]) -> Vec<CompletionItem> {
-    let mut ranked: Vec<(u32, usize, CompletionItem)> = files
-        .iter()
-        .enumerate()
-        .filter_map(|(index, path)| {
-            let score = match_score(query, path)?;
-            Some((
-                score,
-                index,
-                CompletionItem {
-                    value: path.clone(),
-                    label: path.clone(),
-                    detail: "file".to_string(),
-                    insert: format!("@{path} "),
-                    kind: CompletionKind::File,
-                },
-            ))
-        })
-        .collect();
-    ranked.sort_by_key(|(score, order, _)| (*score, *order));
-    ranked
-        .into_iter()
-        .map(|(_, _, item)| item)
-        .take(60)
-        .collect()
+    let mut ranked = Ranked::new(query, 60);
+    for file in files {
+        ranked.consider(file, Source::File);
+        if ranked.full_of_prefixes() {
+            break;
+        }
+    }
+    ranked.items()
 }
 
-fn format_command_detail(description: &str, argument: Option<&str>) -> String {
-    match argument {
-        Some(argument) => format!("{description}  {argument}"),
-        None => description.to_string(),
-    }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Score {
+    Prefix,
+    Substring(usize),
+    Subsequence(usize),
 }
 
-fn match_score(query: &str, candidate: &str) -> Option<u32> {
-    if query.is_empty() {
-        return Some(0);
+struct Match<'a> {
+    key: (Score, u8),
+    name: &'a str,
+    source: Source<'a>,
+}
+
+struct Ranked<'a> {
+    query: String,
+    folded: String,
+    limit: usize,
+    matches: Vec<Match<'a>>,
+}
+
+impl<'a> Ranked<'a> {
+    fn new(query: &str, limit: usize) -> Self {
+        Self {
+            query: query.chars().flat_map(char::to_lowercase).collect(),
+            folded: String::new(),
+            limit,
+            matches: Vec::new(),
+        }
     }
-    let query = query.to_lowercase();
-    let candidate_lower = candidate.to_lowercase();
-    if candidate_lower.starts_with(&query) {
-        return Some(0);
+
+    fn full_of_prefixes(&self) -> bool {
+        self.matches.len() == self.limit
+            && self
+                .matches
+                .last()
+                .is_some_and(|m| m.key.0 == Score::Prefix)
     }
-    if let Some(index) = candidate_lower.find(&query) {
-        return Some(10 + index as u32);
+
+    fn consider(&mut self, name: &'a str, source: Source<'a>) {
+        let Some(score) = self.score(name) else {
+            return;
+        };
+        let priority = match source {
+            Source::Command(_) | Source::File => 0,
+            Source::Dynamic(_) => 1,
+            Source::Alias(_) => 2,
+        };
+        let key = (score, priority);
+        let index = self.matches.partition_point(|m| m.key <= key);
+        if index == self.limit
+            || matches!(source, Source::Dynamic(_)) && self.matches.iter().any(|m| m.name == name)
+        {
+            return;
+        }
+        if self.matches.len() == self.limit {
+            self.matches.pop();
+        }
+        self.matches.insert(index, Match { key, name, source });
     }
-    let mut chars = candidate_lower.chars();
-    let mut skipped = 0u32;
-    for wanted in query.chars() {
-        let mut found = false;
-        for next in chars.by_ref() {
-            if next == wanted {
-                found = true;
-                break;
+
+    fn score(&mut self, name: &str) -> Option<Score> {
+        if self.query.is_empty() {
+            return Some(Score::Prefix);
+        }
+        let candidate = if name.chars().any(char::is_uppercase) {
+            self.folded.clear();
+            self.folded
+                .extend(name.chars().flat_map(char::to_lowercase));
+            self.folded.as_str()
+        } else {
+            name
+        };
+        match candidate.find(&self.query) {
+            Some(0) => Some(Score::Prefix),
+            Some(index) => Some(Score::Substring(index)),
+            None => {
+                let mut chars = candidate.chars();
+                let skipped = self.query.chars().try_fold(0, |total, wanted| {
+                    chars.position(|ch| ch == wanted).map(|pos| total + pos)
+                })?;
+                Some(Score::Subsequence(skipped))
             }
-            skipped = skipped.saturating_add(1);
-        }
-        if !found {
-            return None;
         }
     }
-    Some(100 + skipped)
+
+    fn items(self) -> Vec<CompletionItem> {
+        self.matches
+            .into_iter()
+            .map(|m| m.source.item(m.name))
+            .collect()
+    }
 }
+
+const FILE_LIMIT: usize = 4000;
+const ENTRY_LIMIT: usize = FILE_LIMIT * 4;
+const GIT_BYTE_LIMIT: u64 = 4 * 1024 * 1024;
 
 pub fn load_workspace_files(cwd: &str) -> Vec<String> {
-    if let Some(files) = git_files(cwd) {
-        if !files.is_empty() {
-            return files;
-        }
-    }
-    walk_files(Path::new(cwd), 0)
+    git_files(cwd).unwrap_or_else(|| {
+        let root = Path::new(cwd);
+        let mut files = Vec::new();
+        let mut remaining = ENTRY_LIMIT;
+        walk_files(root, root, 4, &mut remaining, &mut files);
+        files.sort_unstable();
+        files
+    })
 }
 
 fn git_files(cwd: &str) -> Option<Vec<String>> {
-    let output = Command::new("git")
+    let mut child = Command::new("git")
         .arg("-C")
         .arg(cwd)
         .args([
@@ -599,56 +392,67 @@ fn git_files(cwd: &str) -> Option<Vec<String>> {
             "--others",
             "--exclude-standard",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .split('\0')
-        .filter(|entry| !entry.is_empty())
-        .take(4000)
-        .map(str::to_string)
-        .collect();
-    files.truncate(4000);
-    Some(files)
+    let result = read_git_paths(BufReader::new(child.stdout.take()?).take(GIT_BYTE_LIMIT));
+    let status = child.wait().ok()?;
+    let (files, capped) = result.ok()?;
+    (status.success() || capped).then_some(files)
 }
 
-fn walk_files(root: &Path, depth: usize) -> Vec<String> {
-    if depth > 4 {
-        return Vec::new();
+fn read_git_paths(mut reader: io::Take<impl BufRead>) -> io::Result<(Vec<String>, bool)> {
+    let mut files = Vec::new();
+    let mut buffer = Vec::new();
+    while files.len() < FILE_LIMIT {
+        buffer.clear();
+        reader.read_until(0, &mut buffer)?;
+        let Some(path) = buffer.strip_suffix(&[0]) else {
+            break;
+        };
+        if let Ok(name) = std::str::from_utf8(path) {
+            if !name.is_empty() {
+                files.push(name.to_owned());
+            }
+        }
     }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
+    let capped = files.len() == FILE_LIMIT || reader.limit() == 0;
+    Ok((files, capped))
+}
+
+fn walk_files(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+    files: &mut Vec<String>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
     };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), ".git" | "target" | "node_modules" | ".eukhe") {
+    for entry in entries {
+        if *remaining == 0 || files.len() == FILE_LIMIT {
+            break;
+        }
+        *remaining -= 1;
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b".") || name == "target" || name == "node_modules" {
             continue;
         }
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            if out.len() >= 4000 {
-                break;
-            }
-            let nested = walk_files(&path, depth + 1);
-            for item in nested {
-                let relative = path.strip_prefix(root).unwrap_or(&path);
-                let prefix = relative.to_string_lossy();
-                out.push(format!("{prefix}/{item}"));
-                if out.len() >= 4000 {
-                    return out;
-                }
-            }
-        } else if let Ok(relative) = path.strip_prefix(root) {
-            out.push(relative.to_string_lossy().to_string());
-            if out.len() >= 4000 {
-                return out;
+        if kind.is_dir() && depth > 0 {
+            walk_files(root, &path, depth - 1, remaining, files);
+        } else if kind.is_file() {
+            if let Some(name) = path.strip_prefix(root).ok().and_then(Path::to_str) {
+                files.push(name.to_owned());
             }
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -656,28 +460,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slash_prefix_ranks_named_commands() {
-        let state = suggestions("/mo", 3, &[], &[]).unwrap();
-        assert!(!state.items.is_empty());
+    fn exact_commands_release_enter_even_when_other_names_share_the_prefix() {
+        let dynamic = [CommandInfo {
+            name: "model-list".into(),
+            ..CommandInfo::default()
+        }];
+        for token in ["/model", "/models", "/auto", "/wf", "/model-list"] {
+            assert!(suggestions(token, token.len(), &dynamic, &[]).is_none());
+        }
+    }
+
+    #[test]
+    fn canonical_dynamic_and_alias_prefixes_precede_fuzzy_matches_without_duplicates(
+    ) -> Result<(), &'static str> {
+        let dynamic = ["model", "more", "more", "models"].map(|name| CommandInfo {
+            name: name.into(),
+            ..CommandInfo::default()
+        });
+        let state = suggestions("/mo", 3, &dynamic, &[]).ok_or("missing /mo suggestions")?;
+        let names: Vec<_> = state.items.iter().map(|item| item.value.as_str()).collect();
+        assert!(names.starts_with(&["model", "more", "models"]));
+        assert_eq!(names.iter().filter(|&&name| name == "models").count(), 1);
         assert!(state
             .items
             .iter()
             .all(|item| item.kind == CompletionKind::Command));
-        assert!(state.items.iter().any(|item| item.value == "model"));
+        Ok(())
     }
 
     #[test]
-    fn at_prefix_completes_files() {
-        let files = vec!["src/main.rs".to_string(), "README.md".to_string()];
-        let state = suggestions("look at @ma", 11, &[], &files).unwrap();
-        assert_eq!(state.items[0].value, "src/main.rs");
-        assert_eq!(state.items[0].insert, "@src/main.rs ");
-    }
-
-    #[test]
-    fn plain_text_has_no_suggestions_but_midline_slash_does() {
+    fn midline_tokens_use_character_offsets_and_stop_at_the_caret() -> Result<(), &'static str> {
+        let state = suggestions("東 λ /mo later", 7, &[], &[]).ok_or("missing /mo")?;
+        assert_eq!((state.start, state.end), (4, 7));
+        assert_eq!(state.items[0].insert, "/model ");
+        let files = vec!["src/École.rs".to_owned()];
+        let state = suggestions("東 @éc later", 5, &[], &files).ok_or("missing @éc")?;
+        assert_eq!((state.start, state.end), (2, 5));
+        assert_eq!(state.items[0].insert, "@src/École.rs ");
+        assert!(suggestions("東 /mo", 6, &[], &[]).is_none());
+        assert!(suggestions("plain /src/mo", 13, &[], &[]).is_none());
         assert!(suggestions("hello world", 11, &[], &[]).is_none());
-        let state = suggestions("hello /mo", 9, &[], &[]).unwrap();
-        assert!(state.items.iter().any(|item| item.value == "model"));
+        Ok(())
+    }
+
+    #[test]
+    fn late_prefix_displaces_only_the_last_tied_file() -> Result<(), &'static str> {
+        let mut files: Vec<_> = (0..100).map(|n| format!("main/{n}")).collect();
+        files.push("ain.rs".to_owned());
+        let state = suggestions("@ain", 4, &[], &files).ok_or("missing @ain")?;
+        assert_eq!(state.items[0].value, "ain.rs");
+        assert_eq!(state.items[1].value, "main/0");
+        assert_eq!(
+            state.items.last().map(|item| item.value.as_str()),
+            Some("main/58")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_git_stream_never_offers_a_truncated_path() -> io::Result<()> {
+        let input = b"one\ntwo\0partial.rs\0".as_slice();
+        let (files, capped) = read_git_paths(input.take(12))?;
+        assert!(capped);
+        assert_eq!(files, ["one\ntwo"]);
+        Ok(())
     }
 }

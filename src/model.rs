@@ -1,7 +1,9 @@
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 
 use crate::autocomplete::CompletionState;
 use crate::editor::Draft;
+use crate::media::Image;
 use crate::protocol::{AgentMessage, CommandInfo, ContentBlock, ModelCost, ModelInfo, ToolDetails};
 use serde_json::Value;
 
@@ -18,7 +20,7 @@ impl Block {
             ContentBlock::Thinking { thinking } => Some(Block::Thinking(thinking.clone())),
             ContentBlock::Reasoning { text } => Some(Block::Thinking(text.clone())),
             ContentBlock::ToolCall { .. } => None,
-            ContentBlock::Image { .. } => None,
+            ContentBlock::Image => None,
             ContentBlock::Other => None,
         }
     }
@@ -27,7 +29,10 @@ impl Block {
 #[derive(Clone, Debug)]
 pub enum Msg {
     Focus,
-    Submit,
+    Submit(String),
+    SubmitDraft,
+    RemoveAttachment(usize),
+    CopyAttachment(usize),
     Stop,
     OpenModel,
     OpenUsage,
@@ -67,36 +72,6 @@ pub fn pending_tools(message: &AgentMessage) -> Vec<Tool> {
         })
         .collect()
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ToolStatus {
-    Running,
-    Done,
-    Error,
-}
-
-impl ToolStatus {
-    pub fn from_error(is_error: bool) -> Self {
-        if is_error {
-            ToolStatus::Error
-        } else {
-            ToolStatus::Done
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tool {
-    pub id: String,
-    pub name: String,
-    pub args: Value,
-    pub status: ToolStatus,
-    pub output: String,
-    pub error: bool,
-    pub details: ToolDetails,
-    pub started_at_ms: Option<u64>,
-    pub ended_at_ms: Option<u64>,
-    pub partial: bool,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolPhase {
@@ -107,37 +82,82 @@ pub enum ToolPhase {
     Cancelled,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tool {
+    pub id: String,
+    pub name: String,
+    pub args: Value,
+    pub phase: ToolPhase,
+    pub output: String,
+    pub details: ToolDetails,
+    pub started_at_ms: Option<u64>,
+    pub ended_at_ms: Option<u64>,
+}
+
 impl Tool {
     pub fn new(id: impl Into<String>, name: impl Into<String>, args: Value) -> Self {
         Tool {
             id: id.into(),
             name: name.into(),
             args,
-            status: ToolStatus::Running,
+            phase: ToolPhase::Pending,
             output: String::new(),
-            error: false,
             details: ToolDetails::default(),
             started_at_ms: None,
             ended_at_ms: None,
-            partial: false,
         }
     }
 
-    pub fn tool_status(&self) -> ToolPhase {
-        match self.status {
-            ToolStatus::Done => ToolPhase::Done,
-            ToolStatus::Error => ToolPhase::Errored,
-            ToolStatus::Running => {
-                if self.ended_at_ms.is_some() {
-                    ToolPhase::Cancelled
-                } else if self.started_at_ms.is_some() {
-                    ToolPhase::Running
-                } else {
-                    ToolPhase::Pending
-                }
+    pub fn command(&self) -> Option<&str> {
+        if let ToolDetails::Bash(details) = &self.details {
+            if !details.command.is_empty() {
+                return Some(&details.command);
             }
         }
+        ["command", "script", "code"]
+            .into_iter()
+            .find_map(|key| self.args.get(key)?.as_str().filter(|s| !s.is_empty()))
     }
+
+    pub fn display_output(&self) -> &str {
+        if self.output.is_empty() {
+            if let ToolDetails::Bash(details) = &self.details {
+                return &details.output;
+            }
+        }
+        if !matches!(self.name.as_str(), "bash" | "exec") {
+            return &self.output;
+        }
+        self.output
+            .strip_prefix("$ ")
+            .and_then(|line| line.strip_prefix(self.command()?))
+            .and_then(|rest| rest.strip_prefix('\n'))
+            .unwrap_or(&self.output)
+    }
+
+    pub(crate) fn finish(&mut self, is_error: bool, last: Option<&ContentBlock>) {
+        self.phase = match &self.details {
+            ToolDetails::Bash(details) if details.cancelled => ToolPhase::Cancelled,
+            _ if is_error && aborted_tool(&self.name, last) => ToolPhase::Cancelled,
+            ToolDetails::Bash(details) if details.exit_code.is_some_and(|code| code != 0) => {
+                ToolPhase::Errored
+            }
+            _ if is_error => ToolPhase::Errored,
+            _ => ToolPhase::Done,
+        };
+    }
+}
+
+fn aborted_tool(name: &str, last: Option<&ContentBlock>) -> bool {
+    let Some(ContentBlock::Text { text }) = last else {
+        return false;
+    };
+    text.strip_prefix("<harness>\n")
+        .and_then(|body| body.strip_suffix("\n</harness>"))
+        .and_then(|body| body.lines().next_back())
+        .and_then(|line| line.strip_prefix("[error] Tool "))
+        .and_then(|rest| rest.strip_suffix(" was aborted"))
+        == Some(name)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -202,9 +222,7 @@ pub struct ModelChoice {
     pub thinking_levels: Vec<String>,
 }
 
-pub const THINKING_LADDER: [&str; 7] = [
-    "off", "minimal", "low", "medium", "high", "xhigh", "max",
-];
+pub const THINKING_LADDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 impl ModelChoice {
     pub fn selector(&self) -> String {
@@ -243,10 +261,7 @@ impl From<&ModelInfo> for ModelChoice {
     }
 }
 
-fn offered_thinking_levels(
-    map: &BTreeMap<String, Option<String>>,
-    reasoning: bool,
-) -> Vec<String> {
+fn offered_thinking_levels(map: &BTreeMap<String, Option<String>>, reasoning: bool) -> Vec<String> {
     const REASONING_DEFAULTS: [&str; 5] = ["off", "minimal", "low", "medium", "high"];
     let mut levels = Vec::new();
     for level in THINKING_LADDER {
@@ -306,7 +321,9 @@ impl ModelPickerState {
         model.name.to_lowercase().contains(&query)
             || model.id.to_lowercase().contains(&query)
             || model.selector().to_lowercase().contains(&query)
-            || provider_label(&model.provider).to_lowercase().contains(&query)
+            || provider_label(&model.provider)
+                .to_lowercase()
+                .contains(&query)
     }
 }
 
@@ -386,11 +403,7 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Attachment {
     Image {
-        data: String,
-        mime: String,
-        width: Option<u32>,
-        height: Option<u32>,
-        progress: Option<f64>,
+        image: std::sync::Arc<Image>,
         blob: Option<String>,
     },
     TextChip {
@@ -398,8 +411,25 @@ pub enum Attachment {
     },
 }
 
+pub(crate) struct Submission {
+    pub id: String,
+    pub draft: Draft,
+    pub attachments: Vec<Attachment>,
+}
+
+pub struct SavedDraft {
+    draft: Draft,
+    attachments: Vec<Attachment>,
+    browsing: Option<(usize, Draft)>,
+}
+
 pub struct App {
     pub entries: Vec<Entry>,
+    pub transcript_epoch: u64,
+    pub ready: bool,
+    pub pasting: bool,
+    pub(crate) pending: Option<Submission>,
+    pub(crate) browsing: Option<Draft>,
     pub draft: Draft,
     pub history: Vec<String>,
     pub history_pos: usize,
@@ -436,7 +466,7 @@ pub struct App {
     pub completion: Option<CompletionState>,
     pub models: Vec<ModelChoice>,
     pub commands: Vec<CommandInfo>,
-    pub files: Vec<String>,
+    pub(crate) files: OnceCell<Vec<String>>,
     pub attachments: Vec<Attachment>,
     pub quit: bool,
     pub dirty: bool,
@@ -446,9 +476,13 @@ pub struct App {
 
 impl App {
     pub fn new(cwd: String) -> Self {
-        let files = crate::autocomplete::load_workspace_files(&cwd);
         Self {
             entries: Vec::new(),
+            transcript_epoch: 0,
+            ready: false,
+            pasting: false,
+            pending: None,
+            browsing: None,
             draft: Draft::new(),
             history: Vec::new(),
             history_pos: 0,
@@ -485,13 +519,51 @@ impl App {
             completion: None,
             models: Vec::new(),
             commands: Vec::new(),
-            files,
+            files: OnceCell::new(),
             attachments: Vec::new(),
             quit: false,
             dirty: true,
             queued: 0,
             tool_collapsed: BTreeMap::new(),
         }
+    }
+
+    pub fn sending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn suspend_draft(&mut self) -> SavedDraft {
+        self.overlay = None;
+        self.completion = None;
+        self.note = None;
+        self.dirty = true;
+        let depth = std::mem::take(&mut self.history_pos);
+        SavedDraft {
+            draft: std::mem::take(&mut self.draft),
+            attachments: std::mem::take(&mut self.attachments),
+            browsing: self
+                .browsing
+                .take()
+                .map(|draft| (self.history.len() - depth, draft)),
+        }
+    }
+
+    pub fn restore_draft(&mut self, saved: SavedDraft) {
+        self.draft = saved.draft;
+        self.attachments = saved.attachments;
+        self.history_pos = saved
+            .browsing
+            .as_ref()
+            .map_or(0, |(index, _)| self.history.len().saturating_sub(*index));
+        self.browsing = saved.browsing.map(|(_, draft)| draft);
+        self.dirty = true;
+    }
+
+    pub fn clear_transcript(&mut self) {
+        self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
+        self.entries.clear();
+        self.tool_collapsed.clear();
+        self.dirty = true;
     }
 
     pub fn current_selector(&self) -> Option<String> {
@@ -572,9 +644,7 @@ impl App {
                 .any(|&index| self.models[index].selector() == selected)
         });
         if !still_visible {
-            picker.selected = visible
-                .first()
-                .map(|&index| self.models[index].selector());
+            picker.selected = visible.first().map(|&index| self.models[index].selector());
         }
     }
 
@@ -670,39 +740,44 @@ impl App {
         self.rate_samples.clear();
     }
 
+    pub(crate) fn reset_session(&mut self) {
+        self.clear_transcript();
+        self.history_pos = 0;
+        self.browsing = None;
+        self.ready = false;
+        self.session_id.clear();
+        self.session_file = None;
+        self.session_name = None;
+        self.context_tokens = 0;
+        self.context_window = 0;
+        self.auto_compaction = false;
+        self.cost = 0.0;
+        self.input_tokens = 0;
+        self.output_tokens = 0;
+        self.cache_read = 0;
+        self.cache_write = 0;
+        self.total_tokens = 0;
+        self.user_messages = 0;
+        self.assistant_messages = 0;
+        self.tool_calls = 0;
+        self.tool_results = 0;
+        self.stats_updated_at_ms = None;
+        self.streaming = false;
+        self.turn_started_at_ms = None;
+        self.reset_rate();
+        self.queued = 0;
+    }
+
     pub fn apply_move(&mut self, cwd: String, fresh: bool) {
         if fresh {
-            self.entries.clear();
-            self.tool_collapsed.clear();
-            self.history_pos = 0;
-            self.session_id.clear();
-            self.session_file = None;
-            self.session_name = None;
-            self.context_tokens = 0;
-            self.context_window = 0;
-            self.auto_compaction = false;
-            self.cost = 0.0;
-            self.input_tokens = 0;
-            self.output_tokens = 0;
-            self.cache_read = 0;
-            self.cache_write = 0;
-            self.total_tokens = 0;
-            self.user_messages = 0;
-            self.assistant_messages = 0;
-            self.tool_calls = 0;
-            self.tool_results = 0;
-            self.stats_updated_at_ms = None;
-            self.streaming = false;
-            self.turn_started_at_ms = None;
-            self.reset_rate();
-            self.attachments.clear();
-            self.queued = 0;
+            self.reset_session();
         }
+        self.ready = false;
         self.overlay = None;
         self.completion = None;
         self.note = None;
         self.pending_notice = Some(format!("Moved to {cwd}"));
-        self.files = crate::autocomplete::load_workspace_files(&cwd);
+        self.files.take();
         self.cwd = cwd;
         self.dirty = true;
     }
@@ -711,7 +786,7 @@ impl App {
         self.tool_collapsed
             .get(&tool.id)
             .copied()
-            .unwrap_or(tool.tool_status() != ToolPhase::Running)
+            .unwrap_or(tool.phase != ToolPhase::Running)
     }
 
     pub fn set_tool_collapsed(&mut self, id: &str, collapsed: bool) {
@@ -792,6 +867,7 @@ impl App {
         if let Some(Entry::Tool(tool)) = self
             .entries
             .iter_mut()
+            .rev()
             .find(|entry| matches!(entry, Entry::Tool(tool) if tool.id == id))
         {
             update(tool);
@@ -800,27 +876,21 @@ impl App {
     }
 
     pub fn ensure_tool(&mut self, tool: Tool) {
-        let known = self
+        if let Some(Entry::Tool(existing)) = self
             .entries
-            .iter()
-            .any(|entry| matches!(entry, Entry::Tool(existing) if existing.id == tool.id));
-        if !known {
-            self.entries.push(Entry::tool(tool));
-            self.dirty = true;
-        }
-    }
-
-    pub fn vision_markers(&self) -> String {
-        let mut parts = Vec::new();
-        for (index, attachment) in self.attachments.iter().enumerate() {
-            if let Attachment::Image { width, height, .. } = attachment {
-                let marker = match (width, height) {
-                    (Some(w), Some(h)) => format!("[Image #{}, {}x{}]", index + 1, w, h),
-                    _ => format!("[Image #{}]", index + 1),
-                };
-                parts.push(marker);
+            .iter_mut()
+            .rev()
+            .find(|entry| matches!(entry, Entry::Tool(existing) if existing.id == tool.id))
+        {
+            if existing.started_at_ms.is_none()
+                && !tool.args.is_null()
+                && existing.args != tool.args
+            {
+                existing.args = tool.args;
+                self.dirty = true;
             }
+            return;
         }
-        parts.join(" ")
+        self.push_entry(Entry::tool(tool));
     }
 }

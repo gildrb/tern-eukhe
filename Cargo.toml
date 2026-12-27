@@ -1,19 +1,32 @@
 [package]
 name = "eukhe-tern"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-rust-version = "1.85"
-description = "Tern Surface Protocol native chat frontend for Eukhe"
+rust-version = "1.88"
+description = "A native Tern interface for Eukhe with an editable composer, image previews and live tool results."
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/gildrb/tern-eukhe"
 keywords = ["tern", "eukhe", "chat", "terminal"]
 categories = ["command-line-utilities"]
 
+[features]
+default = ["tern"]
+tern = ["dep:tern-sdk"]
+
+[[bin]]
+name = "eukhe-tern"
+required-features = ["tern"]
+
+[[test]]
+name = "tern_contract"
+required-features = ["tern"]
+
 [dependencies]
-tern-sdk = "1.0.2"
+base64 = "0.22"
+tern-sdk = { version = "1.0.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[dev-dependencies]
-serde_json = "1"
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "event"] }

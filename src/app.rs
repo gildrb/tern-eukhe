@@ -1,28 +1,46 @@
 use serde_json::{Map, Value};
-use tern_sdk::wire::Edit;
-use tern_sdk::Key;
+use std::mem;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::media::{Image, MAX_IMAGE_BYTES};
 
 use crate::autocomplete;
 use crate::model::{
     blocks_of, pending_tools, App, Attachment, Entry, ModelChoice, ModelPickerState, Msg, Overlay,
-    Tool, ToolStatus,
+    Submission, Tool, ToolPhase,
 };
-use crate::paste::{self, PasteController, Transition};
+use crate::paste;
 use crate::protocol::{
     decode, AgentMessage, CommandsData, Frame, MessagesData, ModelInfo, ModelsData, PromptCommand,
-    SessionState, SessionStats, StreamingBehavior, ToolOutput,
+    SessionState, SessionStats, ToolOutput,
 };
 use crate::rpc::{PickerRequest, Rpc};
 
 pub fn initial_commands(rpc: &mut Rpc) -> Result<(), String> {
-    for command in [
-        "get_state",
-        "get_messages",
-        "get_session_stats",
-        "get_commands",
-    ] {
+    rpc.history_request = Some(rpc.request("get_messages", Map::<String, Value>::new())?);
+    for command in ["get_state", "get_session_stats", "get_commands"] {
         rpc.send_simple(command)?;
     }
+    Ok(())
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn drain_events(rpc: &mut Rpc, app: &mut App) -> Result<(), String> {
+    let time = now_ms();
+    while let Ok(message) = rpc.events().try_recv() {
+        let line = message?;
+        match serde_json::from_str(&line) {
+            Ok(frame) => apply_frame(rpc, app, frame, time),
+            Err(error) => app.set_note(format!("Invalid Eukhe response: {error}")),
+        }
+    }
+    refresh_stats_if_needed(rpc, app);
     Ok(())
 }
 
@@ -54,6 +72,44 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             data,
             error,
         } => {
+            match command.as_str() {
+                "prompt" => {
+                    if let Some(sent) = app
+                        .pending
+                        .take_if(|pending| Some(&pending.id) == id.as_ref())
+                    {
+                        settle_submission(app, sent, success, error);
+                    }
+                    return;
+                }
+                "get_messages" => {
+                    if rpc.history_request.as_ref() != id.as_ref() || id.is_none() {
+                        return;
+                    }
+                    rpc.history_request = None;
+                }
+                "new_session" => {
+                    if id.is_none() || rpc.new_session != id {
+                        return;
+                    }
+                    rpc.new_session = None;
+                    app.dirty = true;
+                    if !success {
+                        app.set_note(
+                            error.unwrap_or_else(|| "Could not start a new session".into()),
+                        );
+                    } else if data.get("cancelled").and_then(Value::as_bool) != Some(true) {
+                        app.reset_session();
+                        app.note = None;
+                        app.completion = None;
+                        if let Err(error) = initial_commands(rpc) {
+                            app.set_note(error);
+                        }
+                    }
+                    return;
+                }
+                _ => {}
+            }
             if let Some((_, request)) = rpc
                 .picker
                 .take_if(|(pending, _)| Some(&*pending) == id.as_ref())
@@ -112,6 +168,31 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
         }
         Frame::AgentEnd => {
             app.streaming = false;
+            for entry in app
+                .entries
+                .iter_mut()
+                .rev()
+                .take_while(|entry| !matches!(entry, Entry::User(_)))
+            {
+                match entry {
+                    Entry::Tool(tool)
+                        if matches!(tool.phase, ToolPhase::Pending | ToolPhase::Running) =>
+                    {
+                        tool.phase = ToolPhase::Cancelled;
+                        tool.ended_at_ms = Some(now_ms);
+                    }
+                    Entry::Assistant {
+                        streaming,
+                        settled_at_ms,
+                        ..
+                    } if *streaming => {
+                        *streaming = false;
+                        *settled_at_ms = Some(now_ms);
+                    }
+                    _ => {}
+                }
+            }
+            app.needs_stats_refresh = true;
             app.turn_started_at_ms = None;
             app.reset_rate();
             app.dirty = true;
@@ -121,6 +202,9 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             message,
             output_tokens,
         } => {
+            if message.role != "assistant" {
+                return;
+            }
             app.replace_streaming(
                 blocks_of(&message),
                 message.error_message.clone(),
@@ -133,7 +217,6 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             ensure_pending_tools(app, &message);
         }
         Frame::MessageEnd { message } => {
-            app.streaming = false;
             if message.role == "assistant" {
                 app.replace_streaming(
                     blocks_of(&message),
@@ -154,6 +237,7 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             let id = tool_call_id;
             app.ensure_tool(Tool::new(id.clone(), tool_name, args));
             app.update_tool(&id, |tool| {
+                tool.phase = ToolPhase::Running;
                 tool.started_at_ms = Some(now_ms);
             });
         }
@@ -162,16 +246,12 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             partial_result,
         } => {
             let decoded = decode::<ToolOutput>(&partial_result);
-            let output = decoded
-                .as_ref()
-                .map(ToolOutput::text)
-                .unwrap_or_else(|| tool_result_text(&partial_result));
+            let output = tool_result_text(decoded.as_ref(), &partial_result);
             if output.is_empty() {
                 return;
             }
             app.update_tool(&tool_call_id, |tool| {
                 tool.output = output;
-                tool.partial = true;
                 if let Some(decoded) = &decoded {
                     tool.details = decoded.decoded_details(&tool.name);
                 }
@@ -183,19 +263,17 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             is_error,
         } => {
             let decoded = decode::<ToolOutput>(&result);
-            let output = decoded
-                .as_ref()
-                .map(ToolOutput::text)
-                .unwrap_or_else(|| tool_result_text(&result));
+            let output = tool_result_text(decoded.as_ref(), &result);
             app.update_tool(&tool_call_id, |tool| {
                 tool.output = output;
-                tool.partial = false;
-                tool.status = ToolStatus::from_error(is_error);
-                tool.error = is_error;
                 tool.ended_at_ms = Some(now_ms);
                 if let Some(decoded) = &decoded {
                     tool.details = decoded.decoded_details(&tool.name);
                 }
+                tool.finish(
+                    is_error,
+                    decoded.as_ref().and_then(|output| output.content.last()),
+                );
             });
         }
         Frame::TurnEnd { error } => {
@@ -251,6 +329,11 @@ fn apply_response(
     now_ms: u64,
 ) {
     if !success {
+        if command == "get_available_models" {
+            if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
+                picker.loading = false;
+            }
+        }
         app.set_note(error.unwrap_or("request failed").to_string());
         return;
     }
@@ -258,16 +341,14 @@ fn apply_response(
         "get_state" => {
             if let Some(state) = decode::<SessionState>(data) {
                 apply_state(app, state);
+            } else {
+                app.set_note("Eukhe returned invalid session state".into());
             }
         }
         "get_messages" => {
             if let Some(messages) = decode::<MessagesData>(data) {
-                app.entries = messages
-                    .messages
-                    .iter()
-                    .flat_map(entries_of_message)
-                    .collect();
-                app.tool_collapsed.clear();
+                app.clear_transcript();
+                app.entries = history_entries(messages.messages);
                 if let Some(notice) = app.pending_notice.take() {
                     app.entries.push(Entry::Notice(notice));
                 }
@@ -296,15 +377,6 @@ fn apply_response(
             app.settle_picker_selection();
             app.dirty = true;
         }
-        "new_session" => {
-            app.entries.clear();
-            app.tool_collapsed.clear();
-            app.session_id.clear();
-            app.session_name = None;
-            app.note = None;
-            app.completion = None;
-            app.dirty = true;
-        }
         _ => {
             app.note = None;
             app.dirty = true;
@@ -313,6 +385,10 @@ fn apply_response(
 }
 
 fn apply_state(app: &mut App, state: SessionState) {
+    app.ready = true;
+    if let Some(file) = state.session_file {
+        app.session_file = Some(file);
+    }
     if let Some(model) = state.model.as_ref() {
         apply_model(app, model);
     }
@@ -362,156 +438,121 @@ fn apply_stats(app: &mut App, stats: SessionStats) {
     app.dirty = true;
 }
 
-fn entries_of_message(message: &AgentMessage) -> Vec<Entry> {
-    match message.role.as_str() {
-        "user" => vec![Entry::user(message.text())],
-        "assistant" => vec![Entry::assistant(message, false)],
-        "toolResult" => {
-            let is_error = message.is_error.unwrap_or(false);
-            let mut tool = Tool::new(
-                message.tool_call_id.clone().unwrap_or_default(),
-                message
-                    .tool_name
-                    .clone()
-                    .unwrap_or_else(|| "tool".to_string()),
-                Value::Null,
-            );
-            tool.status = ToolStatus::from_error(is_error);
-            tool.error = is_error;
-            tool.output = message.text();
-            vec![Entry::tool(tool)]
+fn history_entries(messages: Vec<AgentMessage>) -> Vec<Entry> {
+    let mut entries = Vec::with_capacity(messages.len());
+    let mut pending = Vec::new();
+    for message in messages {
+        match message.role.as_str() {
+            "user" => {
+                pending.clear();
+                entries.push(Entry::user(message.text()));
+            }
+            "assistant" => {
+                pending = pending_tools(&message);
+                entries.push(Entry::assistant(&message, false));
+            }
+            "toolResult" => {
+                let id = message.tool_call_id.as_deref().unwrap_or_default();
+                let mut tool = match pending.iter().position(|tool| tool.id == id) {
+                    Some(index) => pending.swap_remove(index),
+                    None => Tool::new(
+                        id,
+                        message.tool_name.as_deref().unwrap_or("tool"),
+                        Value::Null,
+                    ),
+                };
+                tool.output = message.text();
+                if let Some(details) = message.details {
+                    tool.details = crate::protocol::decode_tool_details(&tool.name, &details);
+                }
+                tool.finish(message.is_error.unwrap_or(false), message.content.last());
+                entries.push(Entry::tool(tool));
+            }
+            _ => {}
         }
-        _ => Vec::new(),
     }
+    entries
 }
 
-fn tool_result_text(result: &Value) -> String {
-    decode::<ToolOutput>(result)
-        .map(|output| output.text())
+fn tool_result_text(output: Option<&ToolOutput>, result: &Value) -> String {
+    output
+        .map(ToolOutput::text)
         .or_else(|| result.as_str().map(str::to_string))
         .unwrap_or_default()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PasteAction {
-    None,
-    Write(String),
-    Note(String),
-}
-
-pub fn apply_paste(app: &mut App, controller: &mut PasteController, bytes: &[u8]) -> PasteAction {
-    match controller.feed(bytes) {
-        Transition::Ignored => PasteAction::None,
-        Transition::Failed(_) => PasteAction::Note("clipboard paste failed".to_string()),
-        Transition::Offered { password, mimes } => match paste::choose_mime(&mimes) {
-            Some(mime) => {
-                if mime.starts_with("image/") {
-                    app.attachments.push(Attachment::Image {
-                        data: String::new(),
-                        mime: mime.clone(),
-                        width: None,
-                        height: None,
-                        progress: Some(0.0),
-                        blob: None,
-                    });
-                    app.dirty = true;
-                }
-                PasteAction::Write(paste::read_request(&password, &mime, "Paste event"))
-            }
-            None => PasteAction::Note("no supported clipboard type".to_string()),
-        },
-        Transition::Chunk { .. } => PasteAction::None,
-        Transition::Done { mime, bytes } => {
-            if bytes.is_empty() {
-                drop_inflight_image(app);
-                return PasteAction::Note("clipboard paste was empty".to_string());
-            }
-            if mime.starts_with("image/") {
-                let dims = paste::decode_image_dim(&bytes, &mime);
-                let data = paste::b64_encode(&bytes);
-                match app
-                    .attachments
-                    .iter_mut()
-                    .rev()
-                    .find(|attachment| in_flight_image(attachment, &mime))
-                {
-                    Some(Attachment::Image {
-                        data: slot,
-                        width: slot_w,
-                        height: slot_h,
-                        progress,
-                        ..
-                    }) => {
-                        *slot = data;
-                        *slot_w = dims.map(|(width, _)| width);
-                        *slot_h = dims.map(|(_, height)| height);
-                        *progress = None;
-                    }
-                    _ => app.attachments.push(Attachment::Image {
-                        data,
-                        mime,
-                        width: dims.map(|(width, _)| width),
-                        height: dims.map(|(_, height)| height),
-                        progress: None,
-                        blob: None,
-                    }),
-                }
-                app.dirty = true;
-                PasteAction::None
-            } else {
-                match String::from_utf8(bytes) {
-                    Ok(text) => {
-                        if paste::should_collapse_text(&text) {
-                            app.attachments.push(Attachment::TextChip { text });
-                        } else {
-                            app.draft.insert(&text);
-                            refresh_completion(app);
-                        }
-                        app.dirty = true;
-                        PasteAction::None
-                    }
-                    Err(_) => PasteAction::Note("clipboard paste was not valid text".to_string()),
-                }
-            }
-        }
+pub fn attach_images(app: &mut App, images: Vec<Image>) -> Result<(), String> {
+    if app.overlay.is_some() {
+        return Err("Close the panel before attaching an image".into());
     }
-}
-
-fn in_flight_image(attachment: &Attachment, mime: &str) -> bool {
-    matches!(
-        attachment,
-        Attachment::Image {
-            data,
-            mime: slot_mime,
-            progress: Some(_),
+    let pending = app.pending.iter().flat_map(|sent| &sent.attachments);
+    let current = app
+        .attachments
+        .iter()
+        .chain(pending)
+        .filter_map(|item| match item {
+            Attachment::Image { image, .. } => Some(image.as_ref()),
+            Attachment::TextChip { .. } => None,
+        });
+    let size = current
+        .chain(&images)
+        .map(|image| image.bytes.len())
+        .sum::<usize>();
+    if size > MAX_IMAGE_BYTES {
+        return Err("Images exceed the 50 MiB attachment limit".into());
+    }
+    app.attachments
+        .extend(images.into_iter().map(|image| Attachment::Image {
+            image: image.into(),
             blob: None,
-            ..
-        } if data.is_empty() && slot_mime == mime
-    )
+        }));
+    app.note = None;
+    app.dirty = true;
+    Ok(())
 }
 
-fn drop_inflight_image(app: &mut App) {
-    if let Some(index) = app.attachments.iter().rposition(|attachment| {
-        matches!(
-            attachment,
-            Attachment::Image {
-                progress: Some(_),
-                blob: None,
-                ..
-            }
-        )
-    }) {
-        app.attachments.remove(index);
-        app.dirty = true;
+pub fn paste_text(app: &mut App, text: String) {
+    if let Some(overlay) = &mut app.overlay {
+        if let Overlay::Model(picker) = overlay {
+            picker.query.push_str(&text);
+            app.settle_picker_selection();
+            app.dirty = true;
+        }
+        return;
     }
+    if paste::should_collapse_text(&text) {
+        app.attachments.push(Attachment::TextChip { text });
+    } else {
+        app.draft.insert(&text);
+        refresh_completion(app);
+    }
+    app.dirty = true;
 }
 
-pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
+#[derive(Default)]
+pub struct Key<'a> {
+    pub name: &'a str,
+    pub text: Option<&'a str>,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub meta: bool,
+}
+
+pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
+    if app.pasting
+        && (app.overlay.is_some()
+            || (key.alt && key.name == "p")
+            || (key.ctrl && matches!(key.name, "p" | "g" | "t" | "d")))
+    {
+        app.set_note("Wait for the paste to finish".into());
+        return;
+    }
     if app.overlay.is_some() {
         handle_overlay_key(rpc, app, key);
         return;
     }
-    if key.alt && key.name == "p" {
+    if (key.alt || key.ctrl) && key.name == "p" {
         open_models(rpc, app);
         return;
     }
@@ -520,7 +561,7 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
         return;
     }
     if app.completion.is_some() {
-        match key.name.as_str() {
+        match key.name {
             "up" => {
                 if let Some(completion) = app.completion.as_mut() {
                     completion.move_selection(-1);
@@ -535,7 +576,7 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
                 app.dirty = true;
                 return;
             }
-            "tab" | "enter" => {
+            "tab" | "enter" if !key.shift && !key.alt => {
                 accept_completion(app);
                 return;
             }
@@ -547,27 +588,22 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
             _ => {}
         }
     }
-    if key.name == "paste" {
-        if let Some(text) = key.text.as_deref() {
-            app.draft.insert(text);
-            refresh_completion(app);
-            app.dirty = true;
-        }
-        return;
-    }
     if !key.ctrl && !key.alt && !key.meta {
-        if let Some(text) = key.typed() {
+        if let Some(text) = key.text {
             app.draft.insert(text);
             refresh_completion(app);
             app.dirty = true;
             return;
         }
     }
-    match key.name.as_str() {
+    match key.name {
         "enter" if key.shift || key.alt => app.draft.insert("\n"),
         "enter" => {
             submit(rpc, app);
             return;
+        }
+        "backspace" if app.draft.is_empty() => {
+            app.attachments.pop();
         }
         "backspace" => app.draft.backspace(),
         "delete" => app.draft.delete(),
@@ -583,18 +619,28 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
             navigate_history(app, false);
             return;
         }
-        "escape" => app.draft.clear(),
+        "escape" if app.streaming => stop_turn(rpc, app),
+        "escape" => {
+            app.draft.clear();
+            app.note = None;
+        }
         "tab" => {}
-        _ if key.ctrl => handle_ctrl(rpc, app, &key.name),
+        _ if key.ctrl => handle_ctrl(rpc, app, key.name),
         _ => return,
     }
     refresh_completion(app);
     app.dirty = true;
 }
 
-pub fn apply_native_edit(app: &mut App, edit: &Edit) {
-    app.draft
-        .apply_native_edit(edit.from, edit.to, &edit.text, edit.cursor, edit.len);
+#[cfg(feature = "tern")]
+pub fn apply_native_edit(app: &mut App, edit: &tern_sdk::wire::Edit) {
+    if !app
+        .draft
+        .apply_native_edit(edit.from, edit.to, &edit.text, edit.cursor, edit.len)
+    {
+        app.set_note("The draft changed before this edit arrived. Try again.".into());
+        return;
+    }
     refresh_completion(app);
     app.dirty = true;
 }
@@ -613,16 +659,21 @@ pub fn refresh_completion(app: &mut App) {
     let previous = app
         .completion
         .as_ref()
-        .and_then(|state| state.selected_item().map(|item| item.value.clone()));
+        .and_then(|state| state.selected_item().map(|item| &item.value));
     let next = autocomplete::suggestions(
         app.draft.text(),
         app.draft.cursor(),
         &app.commands,
-        &app.files,
+        if app.draft.text().contains('@') {
+            app.files
+                .get_or_init(|| autocomplete::load_workspace_files(&app.cwd))
+        } else {
+            &[]
+        },
     )
     .map(|mut state| {
         if let Some(previous) = previous {
-            if let Some(index) = state.items.iter().position(|item| item.value == previous) {
+            if let Some(index) = state.items.iter().position(|item| &item.value == previous) {
                 state.selected = index;
             }
         }
@@ -635,16 +686,15 @@ pub fn refresh_completion(app: &mut App) {
 }
 
 fn accept_completion(app: &mut App) {
-    let Some(completion) = app.completion.clone() else {
+    let Some(completion) = app.completion.take() else {
         return;
     };
-    let Some(item) = completion.selected_item().cloned() else {
+    let Some(item) = completion.selected_item() else {
         return;
     };
     let cursor = completion.start + item.insert.chars().count();
     app.draft
         .replace_chars(completion.start, completion.end, &item.insert, cursor);
-    app.completion = None;
     refresh_completion(app);
     app.dirty = true;
 }
@@ -659,13 +709,18 @@ fn handle_ctrl(rpc: &mut Rpc, app: &mut App, name: &str) {
     match name {
         "c" => {
             if app.streaming {
-                send_simple(rpc, app, "abort");
-                app.set_note("aborting".to_string());
+                stop_turn(rpc, app);
             } else {
                 app.quit = true;
             }
         }
-        "d" => app.quit = app.draft.is_empty(),
+        "d" => app.quit = app.draft.is_empty() && app.attachments.is_empty() && !app.sending(),
+        "a" => app.draft.move_to_edge(true),
+        "e" => app.draft.move_to_edge(false),
+        "k" => app.draft.delete_to_end(),
+        "z" => app.draft.undo(),
+        "g" => open_context(rpc, app),
+        "t" => open_usage(rpc, app),
         "u" => app.draft.drop_before_cursor(),
         "w" => app.draft.delete_word(),
         "j" => app.draft.insert("\n"),
@@ -674,7 +729,7 @@ fn handle_ctrl(rpc: &mut Rpc, app: &mut App, name: &str) {
     }
 }
 
-fn handle_overlay_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
+fn handle_overlay_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
     if matches!(app.overlay, Some(Overlay::Model(_))) {
         handle_model_picker_key(rpc, app, key);
         return;
@@ -720,13 +775,13 @@ fn cycle_picker_scope(app: &mut App, delta: isize) {
     app.dirty = true;
 }
 
-fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
+fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
     if key.ctrl && key.name == "c" {
         app.overlay = None;
         app.dirty = true;
         return;
     }
-    match key.name.as_str() {
+    match key.name {
         "escape" => {
             let has_query = matches!(app.overlay.as_ref(), Some(Overlay::Model(picker)) if !picker.query.is_empty());
             if has_query {
@@ -775,22 +830,12 @@ fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
         }
         _ => {}
     }
-    if key.name == "paste" {
-        if let (Some(text), Some(Overlay::Model(picker))) =
-            (key.text.as_deref(), app.overlay.as_mut())
-        {
-            picker.query.push_str(text);
-        }
-        app.settle_picker_selection();
-        app.dirty = true;
-        return;
-    }
     if key.ctrl && key.name == "u" {
         clear_picker_query(app);
         return;
     }
     if !key.ctrl && !key.alt && !key.meta {
-        if let Some(text) = key.typed() {
+        if let Some(text) = key.text {
             if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
                 picker.query.push_str(text);
             }
@@ -800,10 +845,31 @@ fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key) {
     }
 }
 
-pub fn handle_msg(rpc: &mut Rpc, app: &mut App, msg: Msg) {
+pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a Attachment> {
+    if app.pasting
+        && matches!(
+            msg,
+            Msg::OpenModel
+                | Msg::OpenUsage
+                | Msg::OpenContext
+                | Msg::CloseOverlay
+                | Msg::PickerActivate(_)
+        )
+    {
+        app.set_note("Wait for the paste to finish".into());
+        return None;
+    }
     match msg {
         Msg::Focus => {}
-        Msg::Submit => submit(rpc, app),
+        Msg::Submit(text) => submit_text(rpc, app, text),
+        Msg::SubmitDraft => submit(rpc, app),
+        Msg::RemoveAttachment(index) => {
+            if index < app.attachments.len() {
+                app.attachments.remove(index);
+                app.dirty = true;
+            }
+        }
+        Msg::CopyAttachment(index) => return app.attachments.get(index),
         Msg::Stop => stop_turn(rpc, app),
         Msg::OpenModel => open_models(rpc, app),
         Msg::OpenUsage => open_usage(rpc, app),
@@ -823,12 +889,14 @@ pub fn handle_msg(rpc: &mut Rpc, app: &mut App, msg: Msg) {
         Msg::ActivateItem(item) => activate_item(app, &item),
         Msg::ToggleTool { id, collapsed } => app.set_tool_collapsed(&id, collapsed),
     }
+    None
 }
 
 fn stop_turn(rpc: &mut Rpc, app: &mut App) {
-    send(rpc, app, "abort", Map::new());
-    app.note = Some("stopping".to_string());
-    app.dirty = true;
+    match rpc.send_simple("abort") {
+        Ok(()) => app.set_note("Stopping".into()),
+        Err(error) => app.set_note(error),
+    }
 }
 
 fn open_models(rpc: &mut Rpc, app: &mut App) {
@@ -839,8 +907,8 @@ fn open_models(rpc: &mut Rpc, app: &mut App) {
         loading,
     )));
     app.settle_picker_selection();
-    send(rpc, app, "get_available_models", Map::new());
     app.note = None;
+    send(rpc, app, "get_available_models", Map::new());
     app.dirty = true;
 }
 
@@ -1002,84 +1070,126 @@ fn pick_model_by_selector(rpc: &mut Rpc, app: &mut App, selector: &str) {
 }
 
 fn submit(rpc: &mut Rpc, app: &mut App) {
-    let text = app.draft.text().to_string();
-    submit_text(rpc, app, text);
-}
-
-pub fn submit_text(rpc: &mut Rpc, app: &mut App, text: String) {
-    if text.trim().is_empty() {
+    if app.draft.text().trim().is_empty() && app.attachments.is_empty() {
+        return;
+    }
+    if app.pasting || app.sending() || !rpc.history_loaded() {
+        app.set_note("Wait for the current transfer before sending".into());
         return;
     }
     if picker_busy(rpc, app) {
-        if app.draft.text() != text {
-            app.draft.replace(text);
-        }
         return;
     }
+    app.note = None;
     app.completion = None;
-    app.draft.clear();
-    app.history.insert(0, text.clone());
-    app.history_pos = 0;
     app.dirty = true;
-    match text.strip_prefix('/') {
-        Some(command) => handle_slash(rpc, app, command),
-        None => send_prompt(rpc, app, &text),
+    let draft = mem::take(&mut app.draft);
+    let text = draft.text();
+    if let Some(command) = text.strip_prefix('/') {
+        if handle_slash(rpc, app, command) {
+            remember(app, draft.into_text());
+            return;
+        }
+    }
+    let with_attachments = !text.starts_with('/');
+    let attachments = if with_attachments {
+        app.attachments.as_slice()
+    } else {
+        &[]
+    };
+    let command = PromptCommand::new(text, attachments, app.streaming);
+    match rpc.request("prompt", command) {
+        Ok(id) => {
+            let attachments = if with_attachments {
+                mem::take(&mut app.attachments)
+            } else {
+                Vec::new()
+            };
+            app.pending = Some(Submission {
+                id,
+                draft,
+                attachments,
+            });
+        }
+        Err(error) => {
+            app.draft = draft;
+            app.set_note(error);
+        }
     }
 }
 
-fn handle_slash(rpc: &mut Rpc, app: &mut App, command: &str) {
-    let name = command.split_whitespace().next().unwrap_or("");
+pub fn submit_text(rpc: &mut Rpc, app: &mut App, text: String) {
+    if !app.draft.is_empty() || !app.attachments.is_empty() {
+        app.set_note("Finish your current draft before accepting another prompt".into());
+        return;
+    }
+    app.draft.replace(text);
+    submit(rpc, app);
+}
+
+fn remember(app: &mut App, text: String) {
+    if !text.is_empty() && app.history.last() != Some(&text) {
+        app.history.push(text);
+    }
+    app.browsing = None;
+    app.history_pos = 0;
+}
+
+fn settle_submission(app: &mut App, mut sent: Submission, success: bool, error: Option<String>) {
+    if success {
+        remember(app, sent.draft.into_text());
+    } else {
+        if !app.draft.is_empty() {
+            sent.draft.move_to_edge(false);
+            if !sent.draft.is_empty() {
+                sent.draft.insert("\n\n");
+            }
+            sent.draft.insert(app.draft.text());
+        }
+        app.draft = sent.draft;
+        sent.attachments.append(&mut app.attachments);
+        app.attachments = sent.attachments;
+        app.set_note(error.unwrap_or_else(|| "Prompt rejected".into()));
+        refresh_completion(app);
+    }
+    app.dirty = true;
+}
+
+fn handle_slash(rpc: &mut Rpc, app: &mut App, command: &str) -> bool {
+    let mut parts = command.split_whitespace();
+    let name = parts.next().unwrap_or_default();
     match name {
-        "model" => open_models(rpc, app),
+        "models" | "model" => open_models(rpc, app),
         "context" => open_context(rpc, app),
         "usage" => open_usage(rpc, app),
-        "help" => {
-            app.overlay = Some(Overlay::Help);
-            app.completion = None;
-            app.dirty = true;
-        }
+        "help" | "keys" | "hotkeys" => app.overlay = Some(Overlay::Help),
         "clear" => {
-            app.entries.clear();
-            app.tool_collapsed.clear();
-            app.dirty = true;
+            rpc.history_request = None;
+            app.clear_transcript();
         }
-        "new" => send_simple(rpc, app, "new_session"),
-        "compact" => send_simple(rpc, app, "compact"),
+        "thinking" | "effort" => match parts.next() {
+            None => app.set_note(format!("Thinking: {}", app.thinking)),
+            Some(level) => picker_request(
+                rpc,
+                app,
+                "set_thinking_level",
+                string_fields(&[("level", level)]),
+                PickerRequest::Thinking,
+            ),
+        },
+        "new" => match rpc.request("new_session", Map::<String, Value>::new()) {
+            Ok(id) => rpc.new_session = Some(id),
+            Err(error) => app.set_note(error),
+        },
+        "compact" if parts.next().is_none() => send_simple(rpc, app, "compact"),
         "quit" | "exit" => app.quit = true,
-        _ => send_prompt(rpc, app, &format!("/{command}")),
+        _ => return false,
     }
-}
-
-fn send_prompt(rpc: &mut Rpc, app: &mut App, text: &str) {
-    let mut message = text.trim().to_string();
-    let markers = app.vision_markers();
-    if !markers.is_empty() {
-        message.push(' ');
-        message.push_str(&markers);
-    }
-    let mut command = PromptCommand::new(message);
-    for attachment in &app.attachments {
-        if let Attachment::Image { data, mime, .. } = attachment {
-            if !data.is_empty() {
-                command = command.with_image(data.clone(), mime.clone());
-            }
-        }
-    }
-    if app.streaming {
-        command = command.with_streaming_behavior(StreamingBehavior::Steer);
-    }
-    let mut payload = serde_json::to_value(&command)
-        .ok()
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    payload.remove("type");
-    send(rpc, app, "prompt", payload);
-    app.attachments.clear();
-    app.dirty = true;
+    true
 }
 
 fn navigate_history(app: &mut App, previous: bool) {
-    if app.history.is_empty() {
+    if app.sending() || app.history.is_empty() {
         return;
     }
     let next = if previous {
@@ -1090,40 +1200,63 @@ fn navigate_history(app: &mut App, previous: bool) {
     if next == app.history_pos {
         return;
     }
+    if app.history_pos == 0 {
+        app.browsing = Some(mem::take(&mut app.draft));
+    }
     app.history_pos = next;
-    let text = match app.history.get(next.saturating_sub(1)) {
-        Some(text) if next > 0 => text.clone(),
-        _ => String::new(),
-    };
-    app.draft.replace(text);
+    if next == 0 {
+        if let Some(draft) = app.browsing.take() {
+            app.draft = draft;
+        }
+    } else {
+        app.draft
+            .replace(app.history[app.history.len() - next].clone());
+    }
+    refresh_completion(app);
     app.dirty = true;
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::model::Block;
+    use serde_json::json;
 
-    fn echo_rpc() -> Rpc {
-        Rpc::spawn(std::process::Command::new("cat"), None).unwrap()
+    fn echo_rpc() -> Result<Rpc, String> {
+        Rpc::spawn(std::process::Command::new("cat"), || {})
     }
 
-    fn next_command(rpc: &Rpc) -> Value {
+    fn next_command(rpc: &Rpc) -> Result<Value, String> {
         let line = rpc
             .events()
             .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap()
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
+            .map_err(|error| error.to_string())??;
+        serde_json::from_str(&line).map_err(|error| error.to_string())
     }
 
-    fn reply(rpc: &mut Rpc, app: &mut App, request: &Value, success: bool, data: Value) {
-        let frame = serde_json::json!({"type":"response", "command":request["type"], "id":request["id"], "success":success, "error":"denied", "data":data});
-        apply_frame(rpc, app, Frame::parse(&frame.to_string()).unwrap(), 0);
+    fn reply(
+        rpc: &mut Rpc,
+        app: &mut App,
+        request: &Value,
+        success: bool,
+        data: Value,
+    ) -> Result<(), String> {
+        let frame = Frame::Response {
+            command: request["type"]
+                .as_str()
+                .ok_or("missing request type")?
+                .into(),
+            id: request["id"].as_str().map(str::to_owned),
+            success,
+            error: (!success).then(|| "denied".into()),
+            data,
+        };
+        apply_frame(rpc, app, frame, 0);
+        Ok(())
     }
 
     #[test]
-    fn picker_switch_serializes_model_level_and_prompt() {
-        use serde_json::json;
+    fn picker_switch_serializes_model_level_and_prompt() -> Result<(), String> {
         for (accepted, explicit, level_accepted) in [
             (false, true, false),
             (true, false, false),
@@ -1131,7 +1264,7 @@ mod tests {
             (true, true, true),
         ] {
             let mut app = App::new(".".into());
-            let mut rpc = echo_rpc();
+            let mut rpc = echo_rpc()?;
             let model = json!({"provider":"new", "id":"shared", "name":"New", "reasoning":true});
             apply_response(
                 &mut app,
@@ -1148,12 +1281,13 @@ mod tests {
             picker.pending_level = explicit.then(|| "high".into());
             app.overlay = Some(Overlay::Model(picker));
             pick_model_by_selector(&mut rpc, &mut app, "new/shared");
-            let requested = next_command(&rpc);
+            let requested = next_command(&rpc)?;
             assert_eq!(requested["type"], "set_model");
             assert_eq!(requested["provider"], "new");
             pick_model_by_selector(&mut rpc, &mut app, "new/shared");
             cycle_thinking(&mut rpc, &mut app);
-            submit_text(&mut rpc, &mut app, "draft".into());
+            app.draft.insert("draft");
+            submit(&mut rpc, &mut app);
             assert_eq!(app.draft.text(), "draft");
             reply(
                 &mut rpc,
@@ -1161,24 +1295,24 @@ mod tests {
                 &json!({"type":"set_model", "id":"stale"}),
                 true,
                 model.clone(),
-            );
+            )?;
             assert_eq!(
                 (app.provider.as_str(), app.thinking.as_str()),
                 ("old", "low")
             );
-            reply(&mut rpc, &mut app, &requested, accepted, model.clone());
+            reply(&mut rpc, &mut app, &requested, accepted, model)?;
             if accepted && explicit {
-                let level = next_command(&rpc);
+                let level = next_command(&rpc)?;
                 assert_eq!(level["type"], "set_thinking_level");
                 assert_eq!(level["level"], "high");
                 assert_eq!(app.provider, "new");
                 submit(&mut rpc, &mut app);
-                reply(&mut rpc, &mut app, &level, level_accepted, Value::Null);
+                reply(&mut rpc, &mut app, &level, level_accepted, Value::Null)?;
             } else if !accepted {
                 assert_eq!(app.provider, "old");
                 assert_eq!(app.note.as_deref(), Some("denied"));
             }
-            let refresh = next_command(&rpc);
+            let refresh = next_command(&rpc)?;
             assert_eq!(refresh["type"], "get_state");
             let level = if level_accepted { "high" } else { "low" };
             reply(
@@ -1187,102 +1321,369 @@ mod tests {
                 &refresh,
                 true,
                 json!({"thinkingLevel":level}),
-            );
+            )?;
             assert_eq!(app.thinking, level);
             assert_eq!(
                 app.note.as_deref(),
                 (!accepted || explicit && !level_accepted).then_some("denied")
             );
             submit(&mut rpc, &mut app);
-            assert_eq!(next_command(&rpc)["message"], "draft");
+            assert_eq!(next_command(&rpc)?["message"], "draft");
         }
+        Ok(())
     }
 
     #[test]
-    fn picker_write_failure_preserves_active_model_and_error() {
-        let mut rpc = Rpc::spawn(std::process::Command::new("true"), None).unwrap();
+    fn picker_write_failure_preserves_active_model_and_error() -> Result<(), String> {
+        let mut rpc = Rpc::spawn(std::process::Command::new("true"), || {})?;
         assert!(rpc
             .events()
             .recv_timeout(std::time::Duration::from_secs(2))
-            .unwrap()
-            .is_none());
+            .map_err(|error| error.to_string())?
+            .is_err());
         let mut app = App::new(".".into());
         app.provider = "old".into();
         apply_response(
             &mut app,
             "get_available_models",
             true,
-            &serde_json::json!({"models":[{"provider":"other", "id":"model"}]}),
+            &json!({"models":[{"provider":"other", "id":"model"}]}),
             None,
             0,
         );
         pick_model_by_selector(&mut rpc, &mut app, "other/model");
         assert_eq!(app.provider, "old");
         assert!(rpc.picker.is_none());
-        assert!(app.note.as_deref().unwrap().contains("rpc write failed"));
+        assert!(app
+            .note
+            .as_deref()
+            .is_some_and(|s| s.contains("rpc write failed")));
+        Ok(())
     }
 
-    #[test]
-    fn tool_end_decodes_details_once() {
-        let start = Frame::parse(
-            r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"ls"}}"#,
-        )
-        .unwrap();
-        let mut app = App::new(".".to_string());
-        let mut rpc = echo_rpc();
-        apply_frame(&mut rpc, &mut app, start, 500);
-        let frame = Frame::parse(
-      r#"{"type":"tool_execution_end","toolCallId":"t1","result":{"content":[{"type":"text","text":"out"}],"details":{"command":"ls","exitCode":2}},"isError":true}"#,
-        )
-        .unwrap();
-        apply_frame(&mut rpc, &mut app, frame, 1_000);
-        match app.entries.as_slice() {
-            [Entry::Tool(tool)] => {
-                assert!(tool.error);
-                assert_eq!(tool.output, "out");
-                assert_eq!(tool.ended_at_ms, Some(1_000));
-                assert_eq!(
-                    tool.details,
-                    crate::protocol::ToolDetails::Bash(crate::protocol::BashDetails {
-                        command: "ls".to_string(),
-                        output: String::new(),
-                        exit_code: Some(2),
-                        cancelled: false,
-                        truncated: false,
-                    })
-                );
-            }
-            _ => panic!("expected one tool entry"),
+    fn image() -> Image {
+        Image {
+            bytes: vec![0xfb, 0xff],
+            mime: "image/png",
+            width: 7,
+            height: 3,
         }
     }
 
+    fn chip(text: &str) -> Attachment {
+        Attachment::TextChip { text: text.into() }
+    }
+
     #[test]
-    fn a_real_turn_renders_the_reply_and_the_tool_card() {
-        let mut app = App::new(".".to_string());
-        let mut rpc = echo_rpc();
-        for line in [
-            r#"{"type":"message_start","message":{"role":"user","content":"hello","timestamp":1}}"#,
-            r#"{"type":"message_start","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking now"},{"type":"text","text":"Hello from Eukhe"},{"type":"toolCall","id":"call-1","name":"bash","arguments":{"script":"echo hi"}}],"api":"faux","provider":"faux","model":"faux-1","stopReason":"toolUse","timestamp":2}}"#,
-            r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"thinking","thinking":"thinking now"},{"type":"text","text":"Hello from Eukhe"},{"type":"toolCall","id":"call-1","name":"bash","arguments":{"script":"echo hi"}}],"api":"faux","provider":"faux","model":"faux-1","stopReason":"toolUse","timestamp":2}}"#,
-            r#"{"type":"tool_execution_end","toolCallId":"call-1","toolName":"bash","result":{"content":[{"type":"text","text":"hi"}]},"isError":false}"#,
+    fn rejected_prompt_retries_before_typeahead_in_attachment_order() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.history.push("earlier".into());
+        app.draft.insert("compare");
+        app.draft.move_to_edge(true);
+        attach_images(&mut app, vec![image()])?;
+        app.attachments.push(chip("with\n"));
+        submit(&mut rpc, &mut app);
+        let first = next_command(&rpc)?;
+        assert_eq!(first["message"], "compare\n[Image #1, 7x3]\nwith\n");
+        assert!(first.get("streamingBehavior").is_none());
+        app.draft.insert("contrast");
+        navigate_history(&mut app, true);
+        attach_images(
+            &mut app,
+            vec![Image {
+                bytes: vec![0, 1, 2, 3],
+                mime: "image/jpeg",
+                width: 8,
+                height: 5,
+            }],
+        )?;
+        app.attachments.push(chip("and explain"));
+        let wrong = json!({"type":"prompt", "id":"unrelated"});
+        reply(&mut rpc, &mut app, &wrong, true, Value::Null)?;
+        assert!(app.sending());
+        assert_eq!(app.draft.text(), "contrast");
+        reply(&mut rpc, &mut app, &first, false, Value::Null)?;
+        assert_eq!(app.note.as_deref(), Some("denied"));
+        assert_eq!(app.draft.text(), "compare\n\ncontrast");
+        assert_eq!(app.history, ["earlier"]);
+
+        submit(&mut rpc, &mut app);
+        let retry = next_command(&rpc)?;
+        assert_eq!(
+            retry["message"],
+            "compare\n\ncontrast\n[Image #1, 7x3]\nwith\n[Image #2, 8x5]\nand explain"
+        );
+        assert_eq!(
+            retry["images"],
+            json!([
+                {"type":"image", "mimeType":"image/png", "data":"+/8="},
+                {"type":"image", "mimeType":"image/jpeg", "data":"AAECAw=="}
+            ])
+        );
+        app.draft.insert("next");
+        app.attachments.push(chip("keep"));
+        navigate_history(&mut app, true);
+        reply(&mut rpc, &mut app, &first, false, Value::Null)?;
+        assert!(app.sending());
+        reply(&mut rpc, &mut app, &retry, true, Value::Null)?;
+        assert!(!app.sending());
+        assert_eq!(app.history, ["earlier", "compare\n\ncontrast"]);
+        assert_eq!(app.draft.text(), "next");
+        assert_eq!(app.attachments, [chip("keep")]);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_paste_stays_in_its_original_editor() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.pasting = true;
+        for name in ["p", "g", "t", "d"] {
+            handle_key(
+                &mut rpc,
+                &mut app,
+                &Key {
+                    name,
+                    ctrl: true,
+                    ..Key::default()
+                },
+            );
+            assert!(!app.quit && app.overlay.is_none());
+        }
+        handle_msg(&mut rpc, &mut app, Msg::OpenModel);
+        assert!(app.overlay.is_none());
+        attach_images(&mut app, vec![image()])?;
+        app.pasting = false;
+        handle_msg(&mut rpc, &mut app, Msg::OpenModel);
+        app.pasting = true;
+        handle_msg(&mut rpc, &mut app, Msg::CloseOverlay);
+        paste_text(&mut app, "astra".into());
+        assert!(matches!(&app.overlay, Some(Overlay::Model(picker)) if picker.query == "astra"));
+        assert!(app.draft.is_empty());
+        assert!(matches!(
+            app.attachments.as_slice(),
+            [Attachment::Image { .. }]
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn slash_in_pasted_content_cannot_consume_the_image_as_a_command() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        let text = "/remind example\n".repeat(12);
+        paste_text(&mut app, text.clone());
+        attach_images(&mut app, vec![image()])?;
+        submit(&mut rpc, &mut app);
+        let prompt = next_command(&rpc)?;
+        let message = prompt["message"].as_str().ok_or("missing prompt")?;
+        assert!(!message.trim_start().starts_with('/'));
+        assert!(message.ends_with(&format!("{text}[Image #1, 7x3]")));
+        assert_eq!(prompt["images"][0]["data"], "+/8=");
+        Ok(())
+    }
+
+    #[test]
+    fn local_and_forwarded_slashes_leave_an_image_for_steering() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        attach_images(&mut app, vec![image()])?;
+        app.draft.insert("/clear");
+        submit(&mut rpc, &mut app);
+        app.draft.insert("/review changes");
+        submit(&mut rpc, &mut app);
+        let slash = next_command(&rpc)?;
+        assert_eq!(slash["message"], "/review changes");
+        assert!(slash.get("images").is_none());
+        reply(&mut rpc, &mut app, &slash, true, Value::Null)?;
+        apply_frame(&mut rpc, &mut app, Frame::AgentStart, 10);
+        submit(&mut rpc, &mut app);
+        let steer = next_command(&rpc)?;
+        assert_eq!(steer["type"], "prompt");
+        assert_eq!(steer["streamingBehavior"], "steer");
+        assert_eq!(steer["message"], "[Image #1, 7x3]");
+        assert_eq!(steer["images"][0]["data"], "+/8=");
+        reply(&mut rpc, &mut app, &steer, true, Value::Null)?;
+        assert_eq!(app.history, ["/clear", "/review changes"]);
+        assert!(app.attachments.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn message_end_settles_only_the_reply_until_agent_end() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        apply_frame(&mut rpc, &mut app, Frame::AgentStart, 10);
+        for (at, frame) in [
+            (
+                20,
+                json!({"type":"message_start", "message":{"role":"assistant", "content":"checking"}}),
+            ),
+            (
+                30,
+                json!({"type":"message_end", "message":{"role":"assistant", "stopReason":"toolUse", "content":[
+                    {"type":"text", "text":"running"},
+                    {"type":"toolCall", "id":"a", "name":"bash"},
+                    {"type":"toolCall", "id":"b", "name":"read"}
+                ]}}),
+            ),
         ] {
-            let frame = Frame::parse(line).unwrap();
-            apply_frame(&mut rpc, &mut app, frame, 100);
+            apply_frame(
+                &mut rpc,
+                &mut app,
+                decode(&frame).ok_or("invalid message")?,
+                at,
+            );
         }
-        assert_eq!(app.entries.len(), 3, "{:?}", app.entries);
-        let names: Vec<&str> = app
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Tool(tool) => Some(tool.name.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(names, vec!["bash"]);
-        let reply = app.entries.iter().find_map(|entry| match entry {
-            Entry::Assistant { blocks, .. } => Some(blocks.clone()),
-            _ => None,
-        });
-        assert!(reply.is_some(), "the assistant reply is missing");
+        assert!(app.streaming);
+        let [Entry::Assistant {
+            blocks,
+            streaming: false,
+            settled_at_ms: Some(30),
+            ..
+        }, Entry::Tool(a), Entry::Tool(b)] = app.entries.as_slice()
+        else {
+            return Err(format!("{:?}", app.entries));
+        };
+        assert_eq!(blocks, &[Block::Text("running".into())]);
+        assert_eq!((a.phase, b.phase), (ToolPhase::Pending, ToolPhase::Pending));
+        for (at, frame) in [
+            (
+                40,
+                json!({"type":"tool_execution_start", "toolCallId":"a", "toolName":"bash"}),
+            ),
+            (
+                50,
+                json!({"type":"tool_execution_update", "toolCallId":"a", "partialResult":"working"}),
+            ),
+            (
+                60,
+                json!({"type":"tool_execution_end", "toolCallId":"a", "isError":true, "result":{
+                    "content":[{"type":"text","text":"failed"}], "details":{"command":"ls", "exitCode":2}
+                }}),
+            ),
+        ] {
+            apply_frame(
+                &mut rpc,
+                &mut app,
+                decode(&frame).ok_or("invalid tool event")?,
+                at,
+            );
+        }
+        assert!(app.streaming);
+        apply_frame(&mut rpc, &mut app, Frame::AgentEnd, 70);
+        assert!(!app.streaming);
+        let [Entry::Assistant {
+            settled_at_ms: Some(30),
+            ..
+        }, Entry::Tool(a), Entry::Tool(b)] = app.entries.as_slice()
+        else {
+            return Err(format!("{:?}", app.entries));
+        };
+        assert_eq!(
+            (a.phase, b.phase),
+            (ToolPhase::Errored, ToolPhase::Cancelled)
+        );
+        assert_eq!(
+            (a.started_at_ms, a.ended_at_ms, b.ended_at_ms),
+            (Some(40), Some(60), Some(70))
+        );
+        assert_eq!(a.output, "failed");
+        assert!(
+            matches!(&a.details, crate::protocol::ToolDetails::Bash(details)
+            if details.command == "ls" && details.exit_code == Some(2))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_parallel_shell_calls_keep_their_own_exit_and_output() -> Result<(), String> {
+        let history: MessagesData = decode(&json!({"messages":[
+            {"role":"assistant","content":[
+                {"type":"toolCall","id":"a","name":"bash","arguments":{"script":"echo a"}},
+                {"type":"toolCall","id":"b","name":"bash","arguments":{"script":"false"}}
+            ]},
+            {"role":"toolResult","toolCallId":"b","isError":false,
+             "content":"$ false\n[step 0 exited 1]\n",
+             "details":{"version":"bash@1","end":{"kind":"finished","status":1}}},
+            {"role":"toolResult","toolCallId":"a","content":"$ echo a\n$ echo a\n",
+             "details":{"version":"bash@1","end":{"kind":"exited","status":0}}}
+        ]}))
+        .ok_or("invalid history")?;
+        let entries = history_entries(history.messages);
+        let [_, Entry::Tool(b), Entry::Tool(a)] = entries.as_slice() else {
+            return Err(format!("{entries:?}"));
+        };
+        assert_eq!((b.command(), b.phase), (Some("false"), ToolPhase::Errored));
+        assert_eq!(b.display_output(), "[step 0 exited 1]\n");
+        assert_eq!((a.command(), a.phase), (Some("echo a"), ToolPhase::Done));
+        assert_eq!(a.display_output(), "$ echo a\n");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_matching_final_abort_diagnostic_cancels_a_failed_tool() -> Result<(), String> {
+        let marker = "<harness>\n[error] Tool bash was aborted\n</harness>";
+        let history: MessagesData = decode(&json!({"messages":[
+            {"role":"toolResult","toolName":"bash","isError":true,
+             "content":[{"type":"text","text":"partial output"},{"type":"text","text":marker}]},
+            {"role":"toolResult","toolName":"bash","isError":false,"content":marker},
+            {"role":"toolResult","toolName":"read","isError":true,"content":marker},
+            {"role":"toolResult","toolName":"bash","isError":true,
+             "content":[{"type":"text","text":marker},{"type":"text","text":"execution failed"}]}
+        ]}))
+        .ok_or("invalid history")?;
+        let entries = history_entries(history.messages);
+        let [Entry::Tool(a), Entry::Tool(b), Entry::Tool(c), Entry::Tool(d)] = entries.as_slice()
+        else {
+            return Err(format!("{entries:?}"));
+        };
+        assert_eq!(
+            [a.phase, b.phase, c.phase, d.phase],
+            [
+                ToolPhase::Cancelled,
+                ToolPhase::Done,
+                ToolPhase::Errored,
+                ToolPhase::Errored
+            ]
+        );
+        assert!(a.display_output().starts_with("partial output"));
+        Ok(())
+    }
+
+    #[test]
+    fn new_session_blocks_sends_until_its_own_history_arrives() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.draft.insert("/new");
+        submit(&mut rpc, &mut app);
+        let new = next_command(&rpc)?;
+        app.draft.insert("next");
+        submit(&mut rpc, &mut app);
+        assert_eq!(app.draft.text(), "next");
+        reply(&mut rpc, &mut app, &new, true, Value::Null)?;
+        let history = next_command(&rpc)?;
+        let stale = json!({"type":"get_messages", "id":"old"});
+        let old = json!({"messages":[{"role":"user","content":"previous session"}]});
+        reply(&mut rpc, &mut app, &stale, true, old.clone())?;
+        submit(&mut rpc, &mut app);
+        assert!(!app.sending());
+        assert_eq!(app.draft.text(), "next");
+        assert!(app.entries.is_empty());
+
+        let partial = json!({"messages":[
+            {"role":"user", "content":[{"type":"image"}]},
+            {"role":"assistant", "content":"unfinished", "stopReason":"aborted"}
+        ]});
+        reply(&mut rpc, &mut app, &history, true, partial)?;
+        reply(&mut rpc, &mut app, &history, true, old)?;
+        assert!(matches!(app.entries.as_slice(),
+            [Entry::User(user), Entry::Assistant { blocks, aborted: true, streaming: false, .. }]
+            if user == "[Image #1]" && blocks == &[Block::Text("unfinished".into())]));
+        submit(&mut rpc, &mut app);
+        assert!(app.sending());
+        assert!(app.draft.is_empty());
+        Ok(())
     }
 }

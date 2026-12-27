@@ -1,260 +1,287 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use eukhe_tern::paste::{should_collapse_text, PasteController, PasteError, Transition};
 
-use eukhe_tern::paste::*;
-
-const PW: &[u8] = b"s3cr3t";
-
-fn ok_packet(pw: &[u8]) -> Vec<u8> {
-    format!("type=read:status=OK:pw={}", b64_encode(pw)).into_bytes()
+fn packet(controller: &mut PasteController, body: &str) -> Transition {
+    controller.feed(body.as_bytes())
 }
 
-fn done_packet(pw: &[u8]) -> Vec<u8> {
-    format!("type=read:status=DONE:pw={}", b64_encode(pw)).into_bytes()
-}
-
-fn data_packet(mime: &str, bytes: &[u8]) -> Vec<u8> {
-    format!(
-        "type=read:status=DATA:mime={};{}",
-        b64_encode(mime.as_bytes()),
-        b64_encode(bytes)
+fn listing(controller: &mut PasteController, pw: &str, data: &[u8]) -> Transition {
+    packet(
+        controller,
+        &format!(
+            "type=read:status=DATA:mime=Lg==:pw={pw};{}",
+            STANDARD.encode(data)
+        ),
     )
-    .into_bytes()
+}
+
+fn read_id(step: Transition, pw: &str, mime: &str) -> Result<String, &'static str> {
+    let Transition::Read(raw) = step else {
+        return Err("no read request for supported offer");
+    };
+    let suffix = format!(
+        ":pw={pw}:name=UGFzdGUgZXZlbnQ=;{}\x1b\\",
+        STANDARD.encode(mime)
+    );
+    let id = raw
+        .strip_prefix("\x1b]5522;type=read:id=")
+        .and_then(|tail| tail.strip_suffix(&suffix))
+        .ok_or("invalid request framing, credentials or MIME choice")?;
+    assert!(!id.is_empty() && id.len() <= 512);
+    assert!(id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"_+.-".contains(&b)));
+    Ok(id.to_owned())
+}
+
+fn offer(
+    controller: &mut PasteController,
+    pw: &str,
+    types: &[u8],
+    mime: &str,
+) -> Result<String, &'static str> {
+    packet(controller, &format!("type=read:status=OK:pw={pw}"));
+    listing(controller, pw, types);
+    read_id(
+        packet(controller, &format!("type=read:status=DONE:pw={pw}")),
+        pw,
+        mime,
+    )
+}
+
+fn reply(controller: &mut PasteController, id: &str, status: &str) -> Transition {
+    packet(controller, &format!("type=read:status={status}:id={id}"))
+}
+
+fn chunk(controller: &mut PasteController, id: &str, mime: &str, bytes: &[u8]) -> Transition {
+    packet(
+        controller,
+        &format!(
+            "type=read:status=DATA:id={id}:mime={};{}",
+            STANDARD.encode(mime),
+            STANDARD.encode(bytes)
+        ),
+    )
 }
 
 #[test]
-fn ok_data_done_happy_path() {
+fn split_mime_offer_and_independently_padded_image_chunks() -> Result<(), &'static str> {
     let mut c = PasteController::new();
-    assert_eq!(c.feed(&ok_packet(PW)), Transition::Ignored);
-    assert_eq!(c.feed(&data_packet("image/png", b"")), Transition::Ignored);
+    c.feed(b"type=read:status=OK:pw=c2VjcmV0");
+    assert!(c.is_reading());
+    listing(&mut c, "c2VjcmV0", b"text/plain image/jpeg image/p");
+    listing(&mut c, "c2VjcmV0", b"ng\n");
+    let id = read_id(
+        c.feed(b"type=read:status=DONE:pw=c2VjcmV0"),
+        "c2VjcmV0",
+        "image/png",
+    )?;
+    reply(&mut c, &id, "OK");
+    let mut data = vec![0xab; 4096];
+    chunk(&mut c, &id, "image/png", &data);
+    chunk(&mut c, &id, "image/png", b"tail");
+    data.extend_from_slice(b"tail");
     assert_eq!(
-        c.feed(&done_packet(PW)),
-        Transition::Offered {
-            password: PW.to_vec(),
-            mimes: vec!["image/png".to_string()]
-        }
-    );
-    assert_eq!(
-        c.feed(&data_packet("image/png", b"\x89PNG")),
-        Transition::Chunk {
-            mime: "image/png".to_string(),
-            bytes: b"\x89PNG".to_vec()
-        }
-    );
-    assert_eq!(
-        c.feed(&done_packet(PW)),
+        reply(&mut c, &id, "DONE"),
         Transition::Done {
-            mime: "image/png".to_string(),
-            bytes: b"\x89PNG".to_vec()
+            mime: "image/png".into(),
+            bytes: data
         }
     );
-    assert_eq!(c.feed(&data_packet("image/png", b"x")), Transition::Ignored);
+    assert!(!c.is_reading());
+    Ok(())
 }
 
 #[test]
-fn kitty_dot_listing() {
+fn overlapping_replies_are_delivered_in_offer_order() -> Result<(), &'static str> {
     let mut c = PasteController::new();
-    assert_eq!(c.feed(&ok_packet(PW)), Transition::Ignored);
-    let listing = b"image/png\nimage/jpeg\n";
-    assert_eq!(c.feed(&data_packet(".", listing)), Transition::Ignored);
+    let first = offer(&mut c, "YQ==", b"text/html text/plain\n", "text/plain")?;
+    reply(&mut c, &first, "OK");
+    chunk(&mut c, &first, "text/plain", b"a");
+    let second = offer(
+        &mut c,
+        "Yg==",
+        b"text/plain text/uri-list\n",
+        "text/uri-list",
+    )?;
+    reply(&mut c, &second, "OK");
+    chunk(&mut c, &second, "text/uri-list", b"file:///x.png");
+    assert_eq!(reply(&mut c, &second, "DONE"), Transition::Ignored);
+    assert_eq!(c.next_ready(), None);
+    chunk(&mut c, &first, "text/plain", b"b");
     assert_eq!(
-        c.feed(&done_packet(PW)),
-        Transition::Offered {
-            password: PW.to_vec(),
-            mimes: vec!["image/png".to_string(), "image/jpeg".to_string()],
-        }
-    );
-}
-
-#[test]
-fn chunk_reassembly() {
-    let mut c = PasteController::new();
-    c.feed(&ok_packet(PW));
-    c.feed(&data_packet("image/gif", b""));
-    c.feed(&done_packet(PW));
-
-    let first = vec![0xab; 4096];
-    let rest = b"tail";
-    assert_eq!(
-        c.feed(&data_packet("image/gif", &first)),
-        Transition::Chunk {
-            mime: "image/gif".to_string(),
-            bytes: first.clone()
-        }
-    );
-    assert_eq!(
-        c.feed(&data_packet("image/gif", rest)),
-        Transition::Chunk {
-            mime: "image/gif".to_string(),
-            bytes: rest.to_vec()
-        }
-    );
-    let mut expected = first;
-    expected.extend_from_slice(rest);
-    assert_eq!(
-        c.feed(&done_packet(PW)),
+        reply(&mut c, &first, "DONE"),
         Transition::Done {
-            mime: "image/gif".to_string(),
-            bytes: expected
+            mime: "text/plain".into(),
+            bytes: b"ab".to_vec()
         }
     );
+    assert!(c.is_reading());
+    assert_eq!(
+        c.next_ready(),
+        Some(Transition::Done {
+            mime: "text/uri-list".into(),
+            bytes: b"file:///x.png".to_vec()
+        })
+    );
+    assert!(!c.is_reading());
+    Ok(())
 }
 
 #[test]
-fn done_with_foreign_password_is_ignored() {
+fn late_replies_after_refusal_cannot_pollute_the_next_paste() -> Result<(), &'static str> {
     let mut c = PasteController::new();
-    c.feed(&ok_packet(PW));
-    assert_eq!(c.feed(&done_packet(b"older")), Transition::Ignored);
+    let expired = offer(&mut c, "YQ==", b"image/png\n", "image/png")?;
     assert_eq!(
-        c.feed(&done_packet(PW)),
-        Transition::Offered {
-            password: PW.to_vec(),
-            mimes: vec![]
-        }
+        reply(&mut c, &expired, "EPERM"),
+        Transition::Failed(PasteError::Refused)
     );
+    let current = offer(&mut c, "Yg==", b"image/png\n", "image/png")?;
+    reply(&mut c, &current, "OK");
+    assert_eq!(
+        chunk(&mut c, &expired, "image/png", b"old"),
+        Transition::Ignored
+    );
+    assert_eq!(reply(&mut c, &expired, "EPERM"), Transition::Ignored);
+    assert_eq!(
+        reply(&mut c, &current, "DONE"),
+        Transition::Failed(PasteError::Empty)
+    );
+    assert!(!c.is_reading());
+    Ok(())
 }
 
 #[test]
-fn new_ok_supersedes_unfinished_read() {
+fn failure_of_first_read_releases_completed_second_read() -> Result<(), &'static str> {
     let mut c = PasteController::new();
-    c.feed(&ok_packet(PW));
-    c.feed(&data_packet("text/plain", b""));
-    c.feed(&done_packet(PW));
-    assert_eq!(c.feed(&ok_packet(b"second")), Transition::Ignored);
-    c.feed(&data_packet("image/webp", b""));
-    assert_eq!(
-        c.feed(&done_packet(b"second")),
-        Transition::Offered {
-            password: b"second".to_vec(),
-            mimes: vec!["image/webp".to_string()]
-        }
-    );
-}
-
-#[test]
-fn non_read_packet_is_ignored_and_garbage_fails() {
-    let mut c = PasteController::new();
-    assert_eq!(c.feed(b"type=write:status=wdata"), Transition::Ignored);
-    assert_eq!(
-        c.feed(b"type=read:status=OK:pw=!!!"),
-        Transition::Failed(PasteError::Base64)
-    );
-    assert_eq!(
-        c.feed(b"type=read:status=DATA;"),
-        Transition::Failed(PasteError::Malformed("DATA without mime"))
-    );
-}
-
-#[test]
-fn mime_priority() {
-    assert_eq!(choose_mime(&[]), None);
-    assert_eq!(choose_mime(&["application/x-custom".to_string()]), None);
-    assert_eq!(
-        choose_mime(&[
-            "text/plain".to_string(),
-            "image/gif".to_string(),
-            "image/png".to_string()
-        ]),
-        Some("image/png".to_string())
-    );
-    assert_eq!(
-        choose_mime(&[
-            "image/gif".to_string(),
-            "image/webp".to_string(),
-            "image/jpeg".to_string()
-        ]),
-        Some("image/jpeg".to_string())
-    );
-    assert_eq!(
-        choose_mime(&["image/gif".to_string(), "image/webp".to_string()]),
-        Some("image/webp".to_string())
-    );
-    assert_eq!(
-        choose_mime(&["text/plain".to_string(), "text/html".to_string()]),
-        Some("text/html".to_string())
-    );
-    assert_eq!(
-        choose_mime(&["text/plain".to_string()]),
-        Some("text/plain".to_string())
-    );
-}
-
-#[test]
-fn png_and_gif_dimensions() {
-    let mut png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
-    png.extend_from_slice(&[0, 0, 0, 13]); // IHDR length (not probed).
-    png.extend_from_slice(b"IHDR");
-    png.extend_from_slice(&800u32.to_be_bytes());
-    png.extend_from_slice(&600u32.to_be_bytes());
-    png.extend_from_slice(&[0; 5]); // bit depth, color type, crc.
-    assert_eq!(decode_image_dim(&png, "image/png"), Some((800, 600)));
-
-    let mut gif = b"GIF89a".to_vec();
-    gif.extend_from_slice(&320u16.to_le_bytes());
-    gif.extend_from_slice(&240u16.to_le_bytes());
-    assert_eq!(decode_image_dim(&gif, "image/gif"), Some((320, 240)));
-
-    assert_eq!(decode_image_dim(&png, "image/avif"), None);
-    assert_eq!(decode_image_dim(b"GIF8", "image/gif"), None);
-    assert_eq!(decode_image_dim(b"\x89PNG\r\n", "image/png"), None);
-}
-
-#[test]
-fn jpeg_and_webp_dimensions() {
-    let mut jpg = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0xaa, 0xbb];
-    jpg.extend_from_slice(&[0xff, 0xc2, 0x00, 0x11, 0x08]);
-    jpg.extend_from_slice(&600u16.to_be_bytes());
-    jpg.extend_from_slice(&800u16.to_be_bytes());
-    assert_eq!(decode_image_dim(&jpg, "image/jpeg"), Some((800, 600)));
-
-    let bits = 799u32 | (599u32 << 14);
-    let mut webp = b"RIFF\x00\x00\x00\x00WEBPVP8L\x00\x00\x00\x00\x2f".to_vec();
-    webp.extend_from_slice(&bits.to_le_bytes());
-    assert_eq!(decode_image_dim(&webp, "image/webp"), Some((800, 600)));
-}
-
-#[test]
-fn collapse_thresholds() {
-    let ten_lines = "a\n".repeat(10);
-    let ten_lines = ten_lines.trim_end_matches('\n');
-    assert_eq!(ten_lines.split('\n').count(), 10);
-    assert!(!should_collapse_text(ten_lines));
-    assert!(!should_collapse_text(&"x".repeat(1000)));
-
-    assert!(should_collapse_text(&"a\n".repeat(11)));
-    assert!(should_collapse_text(&"x".repeat(1001)));
-}
-
-#[test]
-fn wire_strings() {
-    assert_eq!(enable(), "\x1b[?5522h");
-    assert_eq!(disable(), "\x1b[?5522l");
-    assert_eq!(
-        read_request(PW, "image/png", "Paste event"),
-        "\x1b]5522;type=read:pw=czNjcjN0:name=UGFzdGUgZXZlbnQ=;aW1hZ2UvcG5n\x1b\\"
-    );
-    assert_eq!(
-        read_request(PW, "text/plain", ""),
-        "\x1b]5522;type=read:pw=czNjcjN0;dGV4dC9wbGFpbg==\x1b\\"
-    );
-}
-
-#[test]
-fn base64_round_trip() {
-    for payload in [
-        &b""[..],
-        b"f",
-        b"fo",
-        b"foo",
-        b"foob",
-        b"fooba",
-        b"foobar",
-        PW,
-    ] {
+    c.feed(b"type=read:status=OK:pw=YQ==");
+    let second = offer(&mut c, "Yg==", b"text/plain\n", "text/plain")?;
+    reply(&mut c, &second, "OK");
+    chunk(&mut c, &second, "text/plain", b"second");
+    reply(&mut c, &second, "DONE");
+    for malformed in ["type=read:status=OK:status=OK", "type=read:status=DONE"] {
         assert_eq!(
-            b64_decode(b64_encode(payload).as_bytes()).as_deref(),
-            Ok(payload)
+            packet(&mut c, malformed),
+            Transition::Failed(PasteError::Malformed)
         );
+        assert_eq!(c.next_ready(), None);
     }
-    assert_eq!(b64_decode(b"A"), Err(PasteError::Base64)); // length % 4 == 1
-    assert_eq!(b64_decode(b"A=B="), Err(PasteError::Base64)); // data after padding
-    assert_eq!(b64_decode(b"A*=="), Err(PasteError::Base64)); // not in the alphabet
+    listing(&mut c, "YQ==", b"text/plain\n");
+    let first = read_id(
+        c.feed(b"type=read:status=DONE:pw=YQ=="),
+        "YQ==",
+        "text/plain",
+    )?;
+    assert_eq!(
+        reply(&mut c, &first, "EPERM"),
+        Transition::Failed(PasteError::Refused)
+    );
+    assert_eq!(
+        c.next_ready(),
+        Some(Transition::Done {
+            mime: "text/plain".into(),
+            bytes: b"second".to_vec()
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn damaged_chunks_never_complete_with_partial_bytes() -> Result<(), &'static str> {
+    for (mime, data, error) in [
+        ("aW1hZ2UvcG5n", "!!!!", PasteError::Base64),
+        ("dGV4dC9wbGFpbg==", "Yg==", PasteError::Malformed),
+    ] {
+        let mut c = PasteController::new();
+        let id = offer(&mut c, "YQ==", b"image/png\n", "image/png")?;
+        reply(&mut c, &id, "OK");
+        chunk(&mut c, &id, "image/png", b"first");
+        let broken = format!("type=read:status=DATA:id={id}:mime={mime};{data}");
+        assert_eq!(packet(&mut c, &broken), Transition::Failed(error));
+        assert_eq!(reply(&mut c, &id, "DONE"), Transition::Ignored);
+        assert!(!c.is_reading());
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_credentials_and_out_of_sequence_data_are_rejected() -> Result<(), &'static str> {
+    let mut c = PasteController::new();
+    assert!(matches!(
+        c.feed(b"type=read:status=OK:pw=YQ==\x1b\\"),
+        Transition::Failed(_)
+    ));
+    assert!(matches!(
+        c.feed(b"type=read:status=OK:pw=YQ==:pw=Yg=="),
+        Transition::Failed(_)
+    ));
+    assert!(!c.is_reading());
+    let id = offer(&mut c, "YQ==", b"text/plain\n", "text/plain")?;
+    assert_eq!(
+        chunk(&mut c, &id, "text/plain", b"no OK"),
+        Transition::Failed(PasteError::Malformed)
+    );
+    assert!(!c.is_reading());
+    Ok(())
+}
+
+#[test]
+fn oversized_frame_releases_read_even_when_encoded_length_fits() -> Result<(), &'static str> {
+    let mut c = PasteController::new();
+    let id = offer(&mut c, "YQ==", b"image/png\n", "image/png")?;
+    reply(&mut c, &id, "OK");
+    assert_eq!(
+        chunk(&mut c, &id, "image/png", &[0; 4097]),
+        Transition::Failed(PasteError::TooLarge)
+    );
+    assert!(!c.is_reading());
+    Ok(())
+}
+
+#[test]
+fn collapse_counts_scalar_values_and_includes_trailing_empty_lines() {
+    assert!(!should_collapse_text(&"ä".repeat(1000)));
+    assert!(should_collapse_text(&"ä".repeat(1001)));
+    assert!(!should_collapse_text(&"x\n".repeat(9)));
+    assert!(should_collapse_text(&"x\n".repeat(10)));
+}
+
+#[test]
+fn primary_selection_requires_a_primary_read() -> Result<(), &'static str> {
+    let mut c = PasteController::new();
+    c.feed(b"type=read:status=OK:loc=primary:pw=YQ==");
+    listing(&mut c, "YQ==", b"text/plain\n");
+    let Transition::Read(raw) = c.feed(b"type=read:status=DONE:pw=YQ==") else {
+        return Err("missing primary request");
+    };
+    let (header, _) = raw
+        .split_once(":loc=primary:pw=YQ==:name=")
+        .ok_or("selection lost")?;
+    let id = header
+        .strip_prefix("\x1b]5522;type=read:id=")
+        .ok_or("missing id")?;
+    packet(&mut c, &format!("type=read:status=OK:loc=primary:id={id}"));
+    chunk(&mut c, id, "text/plain", b"x");
+    assert_eq!(
+        reply(&mut c, id, "DONE"),
+        Transition::Done {
+            mime: "text/plain".into(),
+            bytes: b"x".to_vec()
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn foreign_offer_packets_cannot_change_the_selected_type() {
+    let mut c = PasteController::new();
+    c.feed(b"type=read:status=OK:pw=YQ==");
+    listing(&mut c, "YQ==", b"application/pdf\n");
+    listing(&mut c, "Yg==", b"image/png\n");
+    c.feed(b"type=read:status=DONE:pw=Yg==");
+    assert_eq!(
+        c.feed(b"type=read:status=DONE:pw=YQ=="),
+        Transition::Failed(PasteError::Unsupported)
+    );
+    assert!(!c.is_reading());
 }
