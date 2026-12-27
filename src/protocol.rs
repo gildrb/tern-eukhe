@@ -1,8 +1,10 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
+use std::sync::Arc;
 
+use crate::media::{Image, MAX_PREVIEW_BYTES};
 use crate::model::Attachment;
-use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+use base64::{display::Base64Display, engine::general_purpose::STANDARD, Engine};
 use std::collections::BTreeMap;
 
 use serde::de::DeserializeOwned;
@@ -51,6 +53,8 @@ pub enum Frame {
     },
     ToolExecutionEnd {
         tool_call_id: String,
+        #[serde(default)]
+        tool_name: Option<String>,
         #[serde(default)]
         result: Value,
         #[serde(default)]
@@ -123,7 +127,7 @@ impl AgentMessage {
         let images = self
             .blocks()
             .iter()
-            .filter(|block| matches!(block, ContentBlock::Image))
+            .filter(|block| matches!(block, ContentBlock::Image(_)))
             .count();
         for index in 1..=images {
             let marker = format!("[Image #{index}");
@@ -175,7 +179,7 @@ pub enum ContentBlock {
         #[serde(default)]
         text: String,
     },
-    Image,
+    Image(#[serde(deserialize_with = "decode_image")] Option<Arc<Image>>),
     ToolCall {
         #[serde(default)]
         id: String,
@@ -188,13 +192,46 @@ pub enum ContentBlock {
     Other,
 }
 
+fn decode_image<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Arc<Image>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Payload {
+        #[serde(default)]
+        data: Value,
+        #[serde(default, rename = "mimeType")]
+        mime: Value,
+    }
+    let payload = Payload::deserialize(deserializer)?;
+    let (Some(data), Some(mime)) = (payload.data.as_str(), payload.mime.as_str()) else {
+        return Ok(None);
+    };
+    if data.len() > MAX_PREVIEW_BYTES.div_ceil(3) * 4
+        || !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    {
+        return Ok(None);
+    }
+    Ok(STANDARD
+        .decode(data)
+        .ok()
+        .filter(|bytes| bytes.len() <= MAX_PREVIEW_BYTES)
+        .and_then(|bytes| Image::from_bytes(bytes).ok())
+        .filter(|image| image.mime == mime)
+        .map(Arc::new))
+}
+
+pub(crate) const IMAGE_UNAVAILABLE: &str = "[Image unavailable]";
+
 impl ContentBlock {
     pub fn text(&self) -> Option<&str> {
         match self {
             ContentBlock::Text { text } | ContentBlock::Reasoning { text } => Some(text),
             ContentBlock::Thinking { thinking } => Some(thinking),
             ContentBlock::ToolCall { .. } => None,
-            ContentBlock::Image => None,
+            ContentBlock::Image(_) => None,
             ContentBlock::Other => None,
         }
     }
@@ -202,7 +239,7 @@ impl ContentBlock {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ToolOutput {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "message_content")]
     pub content: Vec<ContentBlock>,
     #[serde(default)]
     pub details: Option<Value>,
@@ -212,7 +249,10 @@ impl ToolOutput {
     pub fn text(&self) -> String {
         self.content
             .iter()
-            .filter_map(ContentBlock::text)
+            .filter_map(|block| match block {
+                ContentBlock::Image(None) => Some(IMAGE_UNAVAILABLE),
+                _ => block.text(),
+            })
             .collect::<Vec<_>>()
             .join("\n")
     }

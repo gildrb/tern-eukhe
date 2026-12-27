@@ -127,6 +127,7 @@ fn chat(session: &mut Session<Msg>, args: &[String], mut app: App) -> Result<(),
             app.dirty = true;
         }
         if app.dirty {
+            preview_images(session, &mut app);
             let phase = if app.ready && rpc.history_loaded() {
                 Phase::Running
             } else {
@@ -376,7 +377,6 @@ impl Clipboard {
                 app.set_note(result.err().unwrap_or_else(|| "Image copied".into()));
             }
         }
-        let first = app.attachments.len();
         self.uploads.drain(app);
         self.controller.expire();
         while let Some(transition) = step.take().or_else(|| self.controller.next_ready()) {
@@ -406,9 +406,6 @@ impl Clipboard {
         let active = self.controller.is_reading() || self.uploads.busy();
         app.dirty |= active != app.pasting;
         app.pasting = active;
-        if first < app.attachments.len() {
-            preview_images(session, app, first);
-        }
     }
 
     fn copy(&mut self, session: &mut Session<Msg>, item: &Attachment) -> Result<(), String> {
@@ -453,27 +450,38 @@ impl Clipboard {
     }
 }
 
-fn preview_images(session: &mut Session<Msg>, app: &mut App, first: usize) {
+fn preview_images(session: &mut Session<Msg>, app: &mut App) {
     let caps = session.caps();
-    if !caps.has_feature(feature::BLOBS) || !(caps.has_kind("image") || caps.has_kind("attachment"))
-    {
-        return;
-    }
+    let can_preview =
+        caps.has_feature(feature::BLOBS) && (caps.has_kind("image") || caps.has_kind("attachment"));
     let mut preview_error = None;
-    for item in &mut app.attachments[first..] {
-        let Attachment::Image { image, blob } = item else {
-            continue;
-        };
-        if image.bytes.len() > 16 * 1024 * 1024 || image.width.max(image.height) > 4096 {
-            continue;
+    let mut preview = |image: &Image| {
+        if !can_preview
+            || image.bytes.len() > eukhe_tern::media::MAX_PREVIEW_BYTES
+            || image.width.max(image.height) > 4096
+        {
+            return None;
         }
         match session.blob(image.bytes.clone(), Some(image.mime)) {
-            Ok(id) => *blob = Some(id),
-            Err(error) => preview_error = Some(error),
+            Ok(id) => Some(id),
+            Err(error) => {
+                preview_error = Some(error);
+                None
+            }
+        }
+    };
+    app.prepare_reply_previews(&mut preview);
+    for item in &mut app.attachments {
+        if let Attachment::Image {
+            image,
+            blob: blob @ None,
+        } = item
+        {
+            *blob = preview(image);
         }
     }
     if let Some(error) = preview_error {
-        app.set_note(format!("Image attached without a preview: {error}"));
+        app.set_note(format!("Image preview unavailable: {error}"));
     }
 }
 

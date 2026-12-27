@@ -1,16 +1,21 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use crate::autocomplete::CompletionState;
 use crate::editor::Draft;
 use crate::media::Image;
-use crate::protocol::{AgentMessage, CommandInfo, ContentBlock, ModelCost, ModelInfo, ToolDetails};
+use crate::protocol::{
+    AgentMessage, CommandInfo, ContentBlock, ModelCost, ModelInfo, ToolDetails, ToolOutput,
+    IMAGE_UNAVAILABLE,
+};
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Text(String),
     Thinking(String),
+    Image(Arc<Image>),
 }
 
 impl Block {
@@ -20,7 +25,8 @@ impl Block {
             ContentBlock::Thinking { thinking } => Some(Block::Thinking(thinking.clone())),
             ContentBlock::Reasoning { text } => Some(Block::Thinking(text.clone())),
             ContentBlock::ToolCall { .. } => None,
-            ContentBlock::Image => None,
+            ContentBlock::Image(Some(image)) => Some(Block::Image(Arc::clone(image))),
+            ContentBlock::Image(None) => Some(Block::Text(IMAGE_UNAVAILABLE.into())),
             ContentBlock::Other => None,
         }
     }
@@ -33,6 +39,8 @@ pub enum Msg {
     SubmitDraft,
     RemoveAttachment(usize),
     CopyAttachment(usize),
+    #[cfg(feature = "tern")]
+    CopyReply(usize),
     Stop,
     OpenModel,
     OpenUsage,
@@ -49,7 +57,10 @@ pub enum Msg {
     ClearPickerQuery,
     SelectItem(String),
     ActivateItem(String),
-    ToggleTool { id: String, collapsed: bool },
+    ToggleTool {
+        id: String,
+        collapsed: bool,
+    },
 }
 
 pub fn blocks_of(message: &AgentMessage) -> Vec<Block> {
@@ -91,6 +102,7 @@ pub struct Tool {
     pub args: Value,
     pub phase: ToolPhase,
     pub output: String,
+    pub images: Vec<Arc<Image>>,
     pub details: ToolDetails,
     pub started_at_ms: Option<u64>,
     pub ended_at_ms: Option<u64>,
@@ -104,6 +116,7 @@ impl Tool {
             args,
             phase: ToolPhase::Pending,
             output: String::new(),
+            images: Vec::new(),
             details: ToolDetails::default(),
             started_at_ms: None,
             ended_at_ms: None,
@@ -135,6 +148,30 @@ impl Tool {
             .and_then(|line| line.strip_prefix(self.command()?))
             .and_then(|rest| rest.strip_prefix('\n'))
             .unwrap_or(&self.output)
+    }
+
+    pub(crate) fn apply_output(&mut self, output: &ToolOutput, final_result: bool) {
+        let text = output.text();
+        if final_result || !text.is_empty() {
+            self.output = text;
+        }
+        let images = output.content.iter().filter_map(|block| match block {
+            ContentBlock::Image(Some(image)) => Some(image),
+            _ => None,
+        });
+        if (final_result
+            || output
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image(_))))
+            && !self.images.iter().eq(images.clone())
+        {
+            self.images.clear();
+            self.images.extend(images.cloned());
+        }
+        if final_result || output.details.is_some() {
+            self.details = output.decoded_details(&self.name);
+        }
     }
 
     pub(crate) fn finish(&mut self, is_error: bool, last: Option<&ContentBlock>) {
@@ -204,6 +241,21 @@ impl Entry {
 
     pub fn tool(tool: Tool) -> Self {
         Entry::Tool(Box::new(tool))
+    }
+
+    pub(crate) fn reply_images(&self) -> impl DoubleEndedIterator<Item = &Arc<Image>> {
+        let (blocks, images): (&[Block], &[Arc<Image>]) = match self {
+            Entry::Assistant { blocks, .. } => (blocks, &[]),
+            Entry::Tool(tool) => (&[], &tool.images),
+            Entry::User(_) | Entry::Notice(_) => (&[], &[]),
+        };
+        blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Image(image) => Some(image),
+                _ => None,
+            })
+            .chain(images)
     }
 
     pub fn notice(text: String) -> Self {
@@ -433,7 +485,7 @@ pub enum Overlay {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Attachment {
     Image {
-        image: std::sync::Arc<Image>,
+        image: Arc<Image>,
         blob: Option<String>,
     },
     TextChip {
@@ -455,6 +507,8 @@ pub struct SavedDraft {
 
 pub struct App {
     pub entries: Vec<Entry>,
+    #[cfg(feature = "tern")]
+    pub(crate) previews: BTreeMap<usize, Attachment>,
     pub transcript_epoch: u64,
     pub ready: bool,
     pub pasting: bool,
@@ -508,6 +562,8 @@ impl App {
     pub fn new(cwd: String) -> Self {
         Self {
             entries: Vec::new(),
+            #[cfg(feature = "tern")]
+            previews: BTreeMap::new(),
             transcript_epoch: 0,
             ready: false,
             pasting: false,
@@ -589,9 +645,57 @@ impl App {
         self.dirty = true;
     }
 
+    pub fn reply_images(&self) -> impl DoubleEndedIterator<Item = &Arc<Image>> {
+        self.entries.iter().flat_map(Entry::reply_images)
+    }
+
+    pub(crate) fn limit_reply_images(&mut self) {
+        let mut remaining = crate::media::MAX_IMAGE_BYTES;
+        let mut slots = 128;
+        let mut keep = |image: &Image| {
+            if slots == 0 || image.bytes.len() > remaining {
+                slots = 0;
+                return false;
+            }
+            slots -= 1;
+            remaining -= image.bytes.len();
+            true
+        };
+        for entry in self.entries.iter_mut().rev() {
+            match entry {
+                Entry::Assistant { blocks, .. } => {
+                    for block in blocks.iter_mut().rev() {
+                        if matches!(block, Block::Image(image) if !keep(image)) {
+                            *block = Block::Text(IMAGE_UNAVAILABLE.into());
+                            self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
+                        }
+                    }
+                }
+                Entry::Tool(tool) => {
+                    let kept = tool
+                        .images
+                        .iter()
+                        .rev()
+                        .take_while(|image| keep(image))
+                        .count();
+                    if kept < tool.images.len() {
+                        tool.images.drain(..tool.images.len() - kept);
+                        if !tool.output.is_empty() {
+                            tool.output.push('\n');
+                        }
+                        tool.output.push_str(IMAGE_UNAVAILABLE);
+                    }
+                }
+                Entry::User(_) | Entry::Notice(_) => {}
+            }
+        }
+    }
+
     pub fn clear_transcript(&mut self) {
         self.transcript_epoch = self.transcript_epoch.wrapping_add(1);
         self.entries.clear();
+        #[cfg(feature = "tern")]
+        self.previews.clear();
         self.tool_collapsed.clear();
         self.dirty = true;
     }
@@ -839,19 +943,37 @@ impl App {
     }
 
     pub fn push_entry(&mut self, entry: Entry) {
+        let has_images = entry.reply_images().next().is_some();
         self.entries.push(entry);
+        if has_images {
+            self.limit_reply_images();
+        }
         self.dirty = true;
     }
 
     pub fn replace_streaming(
         &mut self,
-        blocks: Vec<Block>,
+        mut blocks: Vec<Block>,
         error: Option<String>,
         aborted: Option<bool>,
         now_ms: u64,
     ) {
         let streaming = aborted.is_none();
         let aborted = aborted.unwrap_or(false);
+        let has_images = blocks.iter().any(|block| matches!(block, Block::Image(_)));
+        if has_images && !streaming {
+            let last = self
+                .entries
+                .iter()
+                .rev()
+                .find(|entry| !matches!(entry, Entry::Tool(_)));
+            if matches!(last, Some(Entry::Assistant {
+                blocks: previous, streaming: false, error: prior_error, aborted: prior_aborted, ..
+            }) if previous == &blocks && prior_error == &error && *prior_aborted == aborted)
+            {
+                return;
+            }
+        }
         if let Some(Entry::Assistant {
             blocks: existing,
             streaming: is_streaming,
@@ -868,6 +990,15 @@ impl App {
                 }
             )
         }) {
+            if has_images {
+                for (new, old) in blocks.iter_mut().zip(existing.iter()) {
+                    if let (Block::Image(new), Block::Image(old)) = (new, old) {
+                        if new.as_ref() == old.as_ref() {
+                            *new = Arc::clone(old);
+                        }
+                    }
+                }
+            }
             *existing = blocks;
             *is_streaming = streaming;
             *existing_error = error;
@@ -888,10 +1019,13 @@ impl App {
                 settled_at_ms: (!streaming).then_some(now_ms),
             });
         }
+        if has_images {
+            self.limit_reply_images();
+        }
         self.dirty = true;
     }
 
-    pub fn update_tool(&mut self, id: &str, update: impl FnOnce(&mut Tool)) {
+    pub fn update_tool(&mut self, id: &str, update: impl FnOnce(&mut Tool)) -> bool {
         if let Some(Entry::Tool(tool)) = self
             .entries
             .iter_mut()
@@ -899,8 +1033,13 @@ impl App {
             .find(|entry| matches!(entry, Entry::Tool(tool) if tool.id == id))
         {
             update(tool);
+            if !tool.images.is_empty() {
+                self.limit_reply_images();
+            }
+            self.dirty = true;
+            return true;
         }
-        self.dirty = true;
+        false
     }
 
     pub fn ensure_tool(&mut self, tool: Tool) {

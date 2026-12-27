@@ -233,6 +233,21 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
                     now_ms,
                 );
                 app.needs_stats_refresh = true;
+            } else if message.role == "toolResult" {
+                if let Some(id) = message.tool_call_id {
+                    finish_tool(
+                        app,
+                        id,
+                        message.tool_name,
+                        ToolOutput {
+                            content: message.content,
+                            details: message.details,
+                        },
+                        message.is_error.unwrap_or(false),
+                        now_ms,
+                    );
+                }
+                return;
             }
             ensure_pending_tools(app, &message);
             app.dirty = true;
@@ -253,36 +268,24 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
             tool_call_id,
             partial_result,
         } => {
-            let decoded = decode::<ToolOutput>(&partial_result);
-            let output = tool_result_text(decoded.as_ref(), &partial_result);
-            if output.is_empty() {
-                return;
+            if let Some(output) = tool_output(partial_result) {
+                app.update_tool(&tool_call_id, |tool| tool.apply_output(&output, false));
             }
-            app.update_tool(&tool_call_id, |tool| {
-                tool.output = output;
-                if let Some(decoded) = &decoded {
-                    tool.details = decoded.decoded_details(&tool.name);
-                }
-            });
         }
         Frame::ToolExecutionEnd {
             tool_call_id,
+            tool_name,
             result,
             is_error,
         } => {
-            let decoded = decode::<ToolOutput>(&result);
-            let output = tool_result_text(decoded.as_ref(), &result);
-            app.update_tool(&tool_call_id, |tool| {
-                tool.output = output;
-                tool.ended_at_ms = Some(now_ms);
-                if let Some(decoded) = &decoded {
-                    tool.details = decoded.decoded_details(&tool.name);
-                }
-                tool.finish(
-                    is_error,
-                    decoded.as_ref().and_then(|output| output.content.last()),
-                );
-            });
+            finish_tool(
+                app,
+                tool_call_id,
+                tool_name,
+                tool_output(result).unwrap_or_default(),
+                is_error,
+                now_ms,
+            );
         }
         Frame::TurnEnd { error } => {
             if let Some(error) = error {
@@ -322,7 +325,12 @@ fn ensure_pending_tools(app: &mut App, message: &AgentMessage) {
 
 fn apply_message_start(app: &mut App, message: &AgentMessage, now_ms: u64) {
     match message.role.as_str() {
-        "assistant" => app.push_entry(Entry::assistant_at(message, true, Some(now_ms), None)),
+        "assistant" => app.replace_streaming(
+            blocks_of(message),
+            message.error_message.clone(),
+            None,
+            now_ms,
+        ),
         "user" => app.push_entry(Entry::user(message.text())),
         _ => {}
     }
@@ -361,6 +369,7 @@ fn apply_response(
             if let Some(messages) = decode::<MessagesData>(data) {
                 app.clear_transcript();
                 app.entries = history_entries(messages.messages);
+                app.limit_reply_images();
                 if let Some(notice) = app.pending_notice.take() {
                     app.entries.push(Entry::Notice(notice));
                 }
@@ -482,11 +491,12 @@ fn history_entries(messages: Vec<AgentMessage>) -> Vec<Entry> {
                         Value::Null,
                     ),
                 };
-                tool.output = message.text();
-                if let Some(details) = message.details {
-                    tool.details = crate::protocol::decode_tool_details(&tool.name, &details);
-                }
-                tool.finish(message.is_error.unwrap_or(false), message.content.last());
+                let output = ToolOutput {
+                    content: message.content,
+                    details: message.details,
+                };
+                tool.apply_output(&output, true);
+                tool.finish(message.is_error.unwrap_or(false), output.content.last());
                 entries.push(Entry::tool(tool));
             }
             _ => {}
@@ -495,11 +505,34 @@ fn history_entries(messages: Vec<AgentMessage>) -> Vec<Entry> {
     entries
 }
 
-fn tool_result_text(output: Option<&ToolOutput>, result: &Value) -> String {
-    output
-        .map(ToolOutput::text)
-        .or_else(|| result.as_str().map(str::to_string))
-        .unwrap_or_default()
+fn tool_output(result: Value) -> Option<ToolOutput> {
+    match result {
+        Value::String(text) => Some(ToolOutput {
+            content: vec![crate::protocol::ContentBlock::Text { text }],
+            details: None,
+        }),
+        value => serde_json::from_value(value).ok(),
+    }
+}
+
+fn finish_tool(
+    app: &mut App,
+    id: String,
+    name: Option<String>,
+    output: ToolOutput,
+    is_error: bool,
+    now_ms: u64,
+) {
+    let finish = |tool: &mut Tool| {
+        tool.apply_output(&output, true);
+        tool.ended_at_ms = Some(now_ms);
+        tool.finish(is_error, output.content.last());
+    };
+    if !app.update_tool(&id, finish) {
+        let mut tool = Tool::new(id, name.unwrap_or_else(|| "tool".into()), Value::Null);
+        finish(&mut tool);
+        app.push_entry(Entry::tool(tool));
+    }
 }
 
 pub fn attach_images(app: &mut App, images: Vec<Image>) -> Result<(), String> {
@@ -902,6 +935,8 @@ pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a A
             }
         }
         Msg::CopyAttachment(index) => return app.attachments.get(index),
+        #[cfg(feature = "tern")]
+        Msg::CopyReply(key) => return app.previews.get(&key),
         Msg::Stop => stop_turn(rpc, app),
         Msg::OpenModel => open_models(rpc, app, ""),
         Msg::OpenUsage => open_usage(rpc, app),
@@ -1757,6 +1792,114 @@ mod tests {
             if details.command == "ls" && details.exit_code == Some(2))
         );
         Ok(())
+    }
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+johsAAAAASUVORK5CYII=";
+
+    #[test]
+    fn streaming_images_are_snapshots_not_deltas() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        let image = json!({"type":"image", "mimeType":"image/png", "data":PNG});
+        let assistant = json!({"role":"assistant", "content":[
+            {"type":"text","text":"before"}, image, {"type":"text","text":"after"}
+        ]});
+        for kind in [
+            "message_start",
+            "message_update",
+            "message_update",
+            "message_end",
+            "message_end",
+        ] {
+            let frame = json!({"type":kind, "message":assistant});
+            apply_frame(
+                &mut rpc,
+                &mut app,
+                decode(&frame).ok_or("invalid assistant")?,
+                1,
+            );
+            assert_eq!(app.reply_images().count(), 1);
+        }
+        let [Entry::Assistant { blocks, .. }] = app.entries.as_slice() else {
+            return Err("expected one assistant reply".into());
+        };
+        assert!(
+            matches!(blocks.as_slice(), [Block::Text(before), Block::Image(_), Block::Text(after)] if before == "before" && after == "after")
+        );
+        let result = json!({"content":[image]});
+        let mut previous = None;
+        for frame in [
+            json!({"type":"tool_execution_start", "toolCallId":"a", "toolName":"read"}),
+            json!({"type":"tool_execution_update", "toolCallId":"a", "partialResult":result}),
+            json!({"type":"tool_execution_update", "toolCallId":"a", "partialResult":result}),
+            json!({"type":"tool_execution_end", "toolCallId":"a", "result":result}),
+            json!({"type":"message_end", "message":{"role":"toolResult","toolCallId":"a","content":[image]}}),
+        ] {
+            apply_frame(&mut rpc, &mut app, decode(&frame).ok_or("invalid tool")?, 2);
+            if frame["type"] != "tool_execution_start" {
+                assert_eq!(app.reply_images().count(), 2);
+                let last = app.reply_images().next_back().ok_or("missing read image")?;
+                if let Some(old) = previous.replace(last.clone()) {
+                    assert!(std::sync::Arc::ptr_eq(&old, last));
+                }
+            }
+        }
+        assert!(
+            matches!(app.entries.last(), Some(Entry::Tool(tool)) if tool.phase == ToolPhase::Done && tool.output.is_empty())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn restored_replies_skip_invalid_payloads_and_preserve_order() {
+        let mut app = App::new(".".into());
+        let png = json!({"type":"image","mimeType":"image/png","data":PNG});
+        let gif = json!({"type":"image","mimeType":"image/gif","data":"R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="});
+        let history = json!({"messages":[
+            {"role":"user","content":[png]},
+            {"role":"assistant","content":[
+                {"type":"image","data":"file:///tmp/s.png","mimeType":"image/png"},
+                {"type":"image","data":false,"mimeType":"image/png"},
+                {"type":"image","data":PNG,"mimeType":"image/jpeg"},
+                {"type":"image","data":PNG},
+                png, {"type":"text","text":"https://example.org/image.png"}
+            ]},
+            {"role":"toolResult","toolCallId":"a","toolName":"python","content":[
+                {"type":"image","data":"AA==","mimeType":"image/png"},
+                {"type":"text","text":"caption"}, gif
+            ]}
+        ]});
+        for _ in 0..2 {
+            apply_response(&mut app, "get_messages", true, &history, None, 0);
+            assert_eq!(
+                app.reply_images()
+                    .map(|image| image.mime)
+                    .collect::<Vec<_>>(),
+                ["image/png", "image/gif"]
+            );
+            assert!(
+                matches!(app.entries.last(), Some(Entry::Tool(tool)) if tool.output == "[Image unavailable]\ncaption")
+            );
+        }
+        app.clear_transcript();
+        assert!(app.reply_images().next().is_none());
+    }
+
+    #[test]
+    fn image_retention_keeps_recent_results_across_a_partial_batch() {
+        let mut app = App::new(".".into());
+        let png = json!({"type":"image","mimeType":"image/png","data":PNG});
+        let history = json!({"messages":[
+            {"role":"assistant","content":[png]},
+            {"role":"toolResult","toolName":"read","toolCallId":"a","content":[png, png]},
+            {"role":"toolResult","toolName":"python","toolCallId":"b","content":vec![png;127]}
+        ]});
+        apply_response(&mut app, "get_messages", true, &history, None, 0);
+        assert_eq!(app.reply_images().count(), 128);
+        assert!(
+            matches!(app.entries.as_slice(), [Entry::Assistant { blocks, .. }, Entry::Tool(a), Entry::Tool(b)]
+            if matches!(blocks.as_slice(), [Block::Text(_)]) && a.images.len() == 1 && b.images.len() == 127)
+        );
     }
 
     #[test]

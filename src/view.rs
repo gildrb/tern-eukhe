@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde_json::{json, Value};
 use tern_sdk::ui::{
     self, AgentStatus, Align, Anchor, ButtonVariant, ChecklistItem, ChecklistMode, ElapsedFormat,
@@ -7,6 +9,7 @@ use tern_sdk::ui::{
 use tern_sdk::{wire::kind, Capabilities};
 
 use crate::autocomplete::{CompletionKind, COMMANDS};
+use crate::media::Image;
 use crate::mobile;
 use crate::model::{
     provider_label, thinking_label, App, Attachment, Block, CatalogStatus, Entry, ModelChoice,
@@ -54,16 +57,64 @@ fn welcome() -> Node<Msg> {
         .into()
 }
 
+impl App {
+    pub fn prepare_reply_previews(&mut self, mut preview: impl FnMut(&Image) -> Option<String>) {
+        self.previews.retain(|_, item| {
+            matches!(item, Attachment::Image { image, .. } if Arc::strong_count(image) > 1)
+        });
+        for image in self.entries.iter().flat_map(Entry::reply_images) {
+            self.previews
+                .entry(Arc::as_ptr(image) as usize)
+                .or_insert_with(|| Attachment::Image {
+                    image: Arc::clone(image),
+                    blob: preview(image),
+                });
+        }
+    }
+}
+
+fn reply_image(app: &App, caps: &Capabilities, image: &Arc<Image>) -> Node<Msg> {
+    let key = Arc::as_ptr(image) as usize;
+    let label = format!("Image  {}×{}", image.width, image.height);
+    let preview: Node<Msg> = match app.previews.get(&key) {
+        Some(Attachment::Image { blob: Some(id), .. }) if caps.has_kind(kind::IMAGE) => ui::image()
+            .blob(id.as_str())
+            .alt(&label)
+            .title(label)
+            .w(f64::from(image.width))
+            .h(f64::from(image.height))
+            .prop("max", json!({"h":"18lines"}))
+            .into(),
+        _ => ui::text(label).tone(Tone::Muted).into(),
+    };
+    ui::row()
+        .align(Align::Center)
+        .gap(Gap::Sm)
+        .child(preview)
+        .child(
+            action_button(caps, "copy", "Copy image", ButtonVariant::Quiet)
+                .on_click(Msg::CopyReply(key)),
+        )
+        .into()
+}
+
 fn transcript_nodes(app: &App, caps: &Capabilities, now_ms: u64) -> Vec<Node<Msg>> {
     let entries = &app.entries;
     let mut nodes = Vec::with_capacity(entries.len());
     let mut index = 0;
+    let image_node = |image: &Arc<Image>| reply_image(app, caps, image);
+    let push_tool = |nodes: &mut Vec<Node<Msg>>, row: usize, tool: &Tool| {
+        nodes.push(tool_node(tool, app.tool_collapsed(tool), caps, now_ms));
+        for (i, image) in tool.images.iter().enumerate() {
+            nodes.push(image_node(image).key(format!("tool-image-{row}-{i}")));
+        }
+    };
     while index < entries.len() {
         match &entries[index] {
             Entry::User(text) => nodes.push(user_node(index, text)),
             Entry::Notice(text) => nodes.push(note_node(index, text, Tone::Muted)),
             Entry::Tool(tool) => {
-                nodes.push(tool_node(tool, app.tool_collapsed(tool), caps, now_ms));
+                push_tool(&mut nodes, index, tool);
             }
             Entry::Assistant {
                 blocks,
@@ -76,6 +127,7 @@ fn transcript_nodes(app: &App, caps: &Capabilities, now_ms: u64) -> Vec<Node<Msg
                 let live = if *streaming {
                     blocks.iter().rposition(|block| match block {
                         Block::Thinking(text) | Block::Text(text) => !text.trim().is_empty(),
+                        Block::Image(_) => false,
                     })
                 } else {
                     None
@@ -93,7 +145,7 @@ fn transcript_nodes(app: &App, caps: &Capabilities, now_ms: u64) -> Vec<Node<Msg
                 }
                 let mut next = index + 1;
                 while let Some(Entry::Tool(tool)) = entries.get(next) {
-                    nodes.push(tool_node(tool, app.tool_collapsed(tool), caps, now_ms));
+                    push_tool(&mut nodes, next, tool);
                     next += 1;
                 }
                 if let Some(reply) = reply_node(
@@ -103,6 +155,7 @@ fn transcript_nodes(app: &App, caps: &Capabilities, now_ms: u64) -> Vec<Node<Msg
                     error.as_deref(),
                     *aborted,
                     *started_at_ms,
+                    image_node,
                 ) {
                     nodes.push(reply);
                 }
@@ -146,7 +199,7 @@ fn thought_reply_node(
         .enumerate()
         .filter_map(|(i, block)| match block {
             Block::Thinking(text) if !text.trim().is_empty() => Some((i, text)),
-            Block::Thinking(_) | Block::Text(_) => None,
+            Block::Thinking(_) | Block::Text(_) | Block::Image(_) => None,
         })
         .peekable();
     thoughts.peek()?;
@@ -181,13 +234,16 @@ fn reply_node(
     error: Option<&str>,
     aborted: bool,
     started_at_ms: Option<u64>,
+    image_node: impl Fn(&Arc<Image>) -> Node<Msg>,
 ) -> Option<Node<Msg>> {
     let mut children: Vec<Node<Msg>> = Vec::new();
     for (i, block) in blocks.iter().enumerate() {
-        if let Block::Text(text) = block {
-            if !text.trim().is_empty() {
+        match block {
+            Block::Text(text) if !text.trim().is_empty() => {
                 children.push(markdown(text, live == Some(i)).into());
             }
+            Block::Image(image) => children.push(image_node(image)),
+            Block::Thinking(_) | Block::Text(_) => {}
         }
     }
     if children.is_empty() && error.is_none() {

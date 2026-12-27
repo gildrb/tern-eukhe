@@ -20,7 +20,7 @@ For a local checkout, `cargo install --path . --locked` builds the same binary. 
 
 ## Use
 
-Inside a Tern pane, `eukhe` opens the native interface when it detects Tern and finds `eukhe-tern` on `PATH`. `EUKHE_TERN_BIN` overrides the frontend path. `TERN_TSP=0 eukhe` runs the terminal interface instead.
+Inside a Tern pane, `eukhe` opens the native interface when it finds `eukhe-tern` on `PATH`. `EUKHE_TERN_BIN` overrides the frontend path. `eukhe --tui` opens the built-in terminal interface. With older versions of Eukhe, use `TERN_TSP=0 eukhe`.
 
 ```sh
 eukhe-tern                  # new session
@@ -49,6 +49,8 @@ The directory control opens Tern's workspace picker. A saved session reopens in 
 ## Images and text
 
 Paste a screenshot or drop an image file into the pane. The composer accepts PNG, JPEG, GIF and WebP, with a combined limit of 50 MiB. An image can be sent without a caption. Select a preview to zoom, or use the controls beside it to copy or remove the attachment.
+
+Images returned by tools appear in the transcript, including when a saved conversation reopens. Select a screenshot to zoom or copy it. Previews use the image data in the session, not paths or links in the reply.
 
 Copying an image uses the clipboard on the machine running `eukhe-tern`: the macOS pasteboard, `wl-copy` on Wayland or `xclip` on X11. It is disabled over SSH. Text copies go through Tern.
 

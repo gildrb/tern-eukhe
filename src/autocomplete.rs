@@ -383,6 +383,10 @@ pub fn load_workspace_files(cwd: &str) -> Vec<String> {
 
 fn git_files(cwd: &str) -> Option<Vec<String>> {
     let mut child = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
         .arg("-C")
         .arg(cwd)
         .args([

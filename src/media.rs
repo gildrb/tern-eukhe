@@ -4,6 +4,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+pub const MAX_PREVIEW_BYTES: usize = 16 * 1024 * 1024;
 const TOO_LARGE: &str = "Image paste exceeds 50 MiB";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
