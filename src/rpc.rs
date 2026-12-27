@@ -27,6 +27,7 @@ pub struct Rpc {
     events: Receiver<Result<String, String>>,
     next_id: u64,
     pub(crate) picker: Option<(String, PickerRequest)>,
+    pub(crate) catalog_request: Option<String>,
     pub(crate) history_request: Option<String>,
     pub(crate) new_session: Option<String>,
 }
@@ -290,6 +291,7 @@ impl Rpc {
             events,
             next_id: 0,
             picker: None,
+            catalog_request: None,
             history_request: None,
             new_session: None,
         })

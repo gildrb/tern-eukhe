@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.metadata.outputs.name }}
+      version: ${{ steps.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - id: metadata
+        shell: bash
+        run: |
+          cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "eukhe-tern" or .name == "eukhe-rex") | "name=\(.name)\nversion=\(.version)"' >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: package
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux-x64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+          - runner: macos-15
+            platform: darwin-arm64
+          - runner: macos-15-intel
+            platform: darwin-x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE: ${{ needs.package.outputs.name }}
+      VERSION: ${{ needs.package.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: cargo test --locked
+      - run: cargo build --locked --release --bin "$PACKAGE"
+      - name: Verify and package binary
+        shell: bash
+        run: |
+          mv "target/release/$PACKAGE" .
+          version=$("./$PACKAGE" --version)
+          test "$version" = "$PACKAGE $VERSION"
+          files=("$PACKAGE")
+          if [[ $PACKAGE == eukhe-rex ]]; then
+            files+=(rex/eukhe.lua)
+          fi
+          tar -czf "$PACKAGE-$VERSION-$PLATFORM.tar.gz" "${files[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-${{ matrix.platform }}
+          path: ${{ env.PACKAGE }}-${{ env.VERSION }}-${{ matrix.platform }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [package, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: release-*
+          merge-multiple: true
+      - run: sha256sum -- *.tar.gz > SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            *.tar.gz
+            SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          gh release create "v$VERSION" ./*.tar.gz SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest --generate-notes

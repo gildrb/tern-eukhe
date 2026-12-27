@@ -439,7 +439,6 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsData {
-    #[serde(default)]
     pub models: Vec<ModelInfo>,
 }
 

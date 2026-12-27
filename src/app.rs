@@ -1,3 +1,4 @@
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::mem;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,8 +7,8 @@ use crate::media::{Image, MAX_IMAGE_BYTES};
 
 use crate::autocomplete;
 use crate::model::{
-    blocks_of, pending_tools, App, Attachment, Entry, ModelChoice, ModelPickerState, Msg, Overlay,
-    Submission, Tool, ToolPhase,
+    blocks_of, pending_tools, App, Attachment, CatalogStatus, Entry, ModelChoice, ModelPickerState,
+    Msg, Overlay, Submission, Tool, ToolPhase,
 };
 use crate::paste;
 use crate::protocol::{
@@ -82,6 +83,12 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
                     }
                     return;
                 }
+                "get_available_models" => {
+                    if id.is_none() || rpc.catalog_request != id {
+                        return;
+                    }
+                    rpc.catalog_request = None;
+                }
                 "get_messages" => {
                     if rpc.history_request.as_ref() != id.as_ref() || id.is_none() {
                         return;
@@ -129,6 +136,7 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
                             return;
                         };
                         apply_model(app, &model);
+                        app.needs_stats_refresh = true;
                         app.dirty = true;
                         if app.current_selector().as_ref() != Some(&selector) {
                             app.set_note("Backend selected a different model".into());
@@ -328,12 +336,16 @@ fn apply_response(
     error: Option<&str>,
     now_ms: u64,
 ) {
+    if command == "get_available_models" {
+        let result = if success {
+            ModelsData::deserialize(data).map_err(|error| format!("Invalid model catalog: {error}"))
+        } else {
+            Err(error.unwrap_or("Could not load models").to_owned())
+        };
+        apply_catalog(app, result);
+        return;
+    }
     if !success {
-        if command == "get_available_models" {
-            if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
-                picker.loading = false;
-            }
-        }
         app.set_note(error.unwrap_or("request failed").to_string());
         return;
     }
@@ -367,20 +379,29 @@ fn apply_response(
                 refresh_completion(app);
             }
         }
-        "get_available_models" => {
-            app.models = decode::<ModelsData>(data)
-                .map(|models| models.models.iter().map(ModelChoice::from).collect())
-                .unwrap_or_default();
-            if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
-                picker.loading = false;
-            }
-            app.settle_picker_selection();
-            app.dirty = true;
-        }
         _ => {
             app.note = None;
             app.dirty = true;
         }
+    }
+}
+
+fn apply_catalog(app: &mut App, result: Result<ModelsData, String>) {
+    let status = match result {
+        Ok(data) if !data.models.is_empty() => {
+            app.models = data.models.into_iter().map(ModelChoice::from).collect();
+            CatalogStatus::Ready
+        }
+        Ok(_) => CatalogStatus::Error("No models available. Check eukhe login.".into()),
+        Err(error) => CatalogStatus::Error(error),
+    };
+    if let CatalogStatus::Error(_) = status {
+        app.models.clear();
+    }
+    if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
+        picker.status = status;
+        app.settle_picker_selection();
+        app.dirty = true;
     }
 }
 
@@ -540,10 +561,9 @@ pub struct Key<'a> {
 }
 
 pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
+    let models = key.name == "p" && (key.ctrl || key.alt || key.meta);
     if app.pasting
-        && (app.overlay.is_some()
-            || (key.alt && key.name == "p")
-            || (key.ctrl && matches!(key.name, "p" | "g" | "t" | "d")))
+        && (app.overlay.is_some() || models || (key.ctrl && matches!(key.name, "g" | "t" | "d")))
     {
         app.set_note("Wait for the paste to finish".into());
         return;
@@ -552,8 +572,8 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
         handle_overlay_key(rpc, app, key);
         return;
     }
-    if (key.alt || key.ctrl) && key.name == "p" {
-        open_models(rpc, app);
+    if models {
+        open_models(rpc, app, "");
         return;
     }
     if key.shift && key.name == "tab" {
@@ -781,6 +801,10 @@ fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
         app.dirty = true;
         return;
     }
+    if (key.ctrl || key.meta) && key.name == "r" {
+        request_models(rpc, app);
+        return;
+    }
     match key.name {
         "escape" => {
             let has_query = matches!(app.overlay.as_ref(), Some(Overlay::Model(picker)) if !picker.query.is_empty());
@@ -800,12 +824,18 @@ fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
             app.move_picker_selection(1);
             return;
         }
+        "home" | "end" | "pageup" | "pagedown" => {
+            let delta = match key.name {
+                "home" => isize::MIN,
+                "end" => isize::MAX,
+                "pageup" => -8,
+                _ => 8,
+            };
+            app.move_picker_selection(delta);
+            return;
+        }
         "enter" => {
-            if let Some(Overlay::Model(picker)) = app.overlay.as_ref() {
-                if let Some(selected) = picker.selected.clone() {
-                    pick_model_by_selector(rpc, app, &selected);
-                }
-            }
+            confirm_model(rpc, app);
             return;
         }
         "tab" => {
@@ -830,7 +860,7 @@ fn handle_model_picker_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
         }
         _ => {}
     }
-    if key.ctrl && key.name == "u" {
+    if (key.ctrl || key.meta) && key.name == "u" {
         clear_picker_query(app);
         return;
     }
@@ -854,6 +884,8 @@ pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a A
                 | Msg::OpenContext
                 | Msg::CloseOverlay
                 | Msg::PickerActivate(_)
+                | Msg::ConfirmModel
+                | Msg::RetryModels
         )
     {
         app.set_note("Wait for the paste to finish".into());
@@ -871,7 +903,7 @@ pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a A
         }
         Msg::CopyAttachment(index) => return app.attachments.get(index),
         Msg::Stop => stop_turn(rpc, app),
-        Msg::OpenModel => open_models(rpc, app),
+        Msg::OpenModel => open_models(rpc, app, ""),
         Msg::OpenUsage => open_usage(rpc, app),
         Msg::OpenContext => open_context(rpc, app),
         Msg::CloseOverlay => {
@@ -880,8 +912,16 @@ pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a A
         }
         Msg::CycleThinking => cycle_thinking(rpc, app),
         Msg::RefreshStats => send_simple(rpc, app, "get_session_stats"),
-        Msg::PickerSelect(item) => select_picker_model(app, &item),
-        Msg::PickerActivate(item) => pick_model_by_selector(rpc, app, &item),
+        Msg::PickerSelect(item) => {
+            select_picker_model(app, item);
+        }
+        Msg::PickerActivate(item) => {
+            if select_picker_model(app, item) {
+                confirm_model(rpc, app);
+            }
+        }
+        Msg::ConfirmModel => confirm_model(rpc, app),
+        Msg::RetryModels => request_models(rpc, app),
         Msg::PickerScope(scope) => set_picker_scope(app, &scope),
         Msg::PickerLevel(level) => set_picker_level(app, &level),
         Msg::ClearPickerQuery => clear_picker_query(app),
@@ -899,17 +939,34 @@ fn stop_turn(rpc: &mut Rpc, app: &mut App) {
     }
 }
 
-fn open_models(rpc: &mut Rpc, app: &mut App) {
+fn open_models(rpc: &mut Rpc, app: &mut App, query: &str) {
     app.completion = None;
-    let loading = app.models.is_empty();
     app.overlay = Some(Overlay::Model(ModelPickerState::new(
         app.current_selector(),
-        loading,
+        query,
     )));
     app.settle_picker_selection();
     app.note = None;
-    send(rpc, app, "get_available_models", Map::new());
+    request_models(rpc, app);
+}
+
+fn request_models(rpc: &mut Rpc, app: &mut App) {
+    let Some(Overlay::Model(picker)) = app.overlay.as_mut() else {
+        return;
+    };
     app.dirty = true;
+    picker.status = if app.models.is_empty() {
+        CatalogStatus::Loading
+    } else {
+        CatalogStatus::Ready
+    };
+    match rpc.request("get_available_models", Map::new()) {
+        Ok(id) => rpc.catalog_request = Some(id),
+        Err(error) => {
+            rpc.catalog_request = None;
+            apply_catalog(app, Err(error));
+        }
+    }
 }
 
 fn open_usage(rpc: &mut Rpc, app: &mut App) {
@@ -933,13 +990,26 @@ pub fn refresh_stats_if_needed(rpc: &mut Rpc, app: &mut App) {
     }
 }
 
-fn select_picker_model(app: &mut App, item: &str) {
-    if let Some(Overlay::Model(picker)) = app.overlay.as_mut() {
-        if picker.selected.as_deref() != Some(item) {
-            picker.selected = Some(item.to_string());
-            picker.pending_level = None;
+fn select_picker_model(app: &mut App, item: String) -> bool {
+    let Some(Overlay::Model(picker)) = app.overlay.as_mut() else {
+        return false;
+    };
+    let Some(model) = app.models.iter().find(|model| model.has_selector(&item)) else {
+        return false;
+    };
+    if !picker.matches(model, &picker.query.to_lowercase()) {
+        return false;
+    }
+    picker.select(Some(item));
+    app.dirty = true;
+    true
+}
+
+fn confirm_model(rpc: &mut Rpc, app: &mut App) {
+    if let Some(Overlay::Model(picker)) = &app.overlay {
+        if let Some(selected) = picker.selected.clone() {
+            pick_model_by_selector(rpc, app, &selected);
         }
-        app.dirty = true;
     }
 }
 
@@ -1159,7 +1229,7 @@ fn handle_slash(rpc: &mut Rpc, app: &mut App, command: &str) -> bool {
     let mut parts = command.split_whitespace();
     let name = parts.next().unwrap_or_default();
     match name {
-        "models" | "model" => open_models(rpc, app),
+        "models" | "model" => open_models(rpc, app, command.trim_start()[name.len()..].trim()),
         "context" => open_context(rpc, app),
         "usage" => open_usage(rpc, app),
         "help" | "keys" | "hotkeys" => app.overlay = Some(Overlay::Help),
@@ -1256,6 +1326,98 @@ mod tests {
     }
 
     #[test]
+    fn model_search_tracks_provider_selection_and_effort_across_refreshes() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.draft.insert("keep this draft");
+        handle_key(
+            &mut rpc,
+            &mut app,
+            &Key {
+                name: "p",
+                meta: true,
+                ..Key::default()
+            },
+        );
+        paste_text(&mut app, "aStRa codex".into());
+        let stale = next_command(&rpc)?;
+        request_models(&mut rpc, &mut app);
+        let current = next_command(&rpc)?;
+        let models = json!({"models": [
+            {"provider":"other", "id":"astra"},
+            {"provider":"openai-codex", "id":"gpt-6-astra", "reasoning":true},
+            {"provider":"openai-codex", "id":"gpt-6.3-astra", "reasoning":true}
+        ]});
+        reply(&mut rpc, &mut app, &current, true, models)?;
+        reply(&mut rpc, &mut app, &stale, false, Value::Null)?;
+        assert_eq!(app.visible_models(), [1, 2]);
+        set_picker_level(&mut app, "high");
+        app.move_picker_selection(isize::MAX);
+        app.move_picker_selection(isize::MIN);
+        paste_text(&mut app, " 6.3".into());
+        assert_eq!(app.visible_models(), [2]);
+        handle_msg(
+            &mut rpc,
+            &mut app,
+            Msg::PickerActivate("other/astra".into()),
+        );
+        assert!(
+            matches!(&app.overlay, Some(Overlay::Model(picker)) if picker.pending_level.is_none())
+        );
+        handle_msg(&mut rpc, &mut app, Msg::ConfirmModel);
+        let change = next_command(&rpc)?;
+        assert_eq!(change["provider"], "openai-codex");
+        assert_eq!(change["modelId"], "gpt-6.3-astra");
+        assert_eq!(app.draft.text(), "keep this draft");
+        Ok(())
+    }
+
+    #[test]
+    fn catalog_failure_cannot_activate_a_stale_row_and_retry_keeps_the_query() -> Result<(), String>
+    {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        submit_text(&mut rpc, &mut app, "/model astr".into());
+        let first = next_command(&rpc)?;
+        reply(
+            &mut rpc,
+            &mut app,
+            &first,
+            true,
+            json!({"models":[{"provider":"a","id":"astra"}]}),
+        )?;
+        for (ok, data, message) in [
+            (false, Value::Null, "denied"),
+            (
+                true,
+                json!({"models":[{"id":"incomplete"}]}),
+                "Invalid model catalog",
+            ),
+            (true, json!({"models":[]}), "eukhe login"),
+        ] {
+            request_models(&mut rpc, &mut app);
+            let request = next_command(&rpc)?;
+            reply(&mut rpc, &mut app, &request, ok, data)?;
+            handle_msg(&mut rpc, &mut app, Msg::ConfirmModel);
+            assert!(matches!(&app.overlay, Some(Overlay::Model(picker))
+                if picker.selected.is_none() && picker.status.message().is_some_and(|s| s.contains(message))));
+        }
+        handle_msg(&mut rpc, &mut app, Msg::RetryModels);
+        let retry = next_command(&rpc)?;
+        reply(
+            &mut rpc,
+            &mut app,
+            &retry,
+            true,
+            json!({"models":[
+                {"provider":"a","id":"other"}, {"provider":"b","id":"astra"}
+            ]}),
+        )?;
+        assert_eq!(app.visible_models(), [1]);
+        Ok(())
+    }
+
+    #[test]
     fn picker_switch_serializes_model_level_and_prompt() -> Result<(), String> {
         for (accepted, explicit, level_accepted) in [
             (false, true, false),
@@ -1277,7 +1439,7 @@ mod tests {
             app.provider = "old".into();
             app.model_id = "shared".into();
             app.thinking = "low".into();
-            let mut picker = ModelPickerState::new(Some("new/shared".into()), false);
+            let mut picker = ModelPickerState::new(Some("new/shared".into()), "");
             picker.pending_level = explicit.then(|| "high".into());
             app.overlay = Some(Overlay::Model(picker));
             pick_model_by_selector(&mut rpc, &mut app, "new/shared");

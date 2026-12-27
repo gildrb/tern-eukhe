@@ -42,6 +42,8 @@ pub enum Msg {
     RefreshStats,
     PickerSelect(String),
     PickerActivate(String),
+    ConfirmModel,
+    RetryModels,
     PickerScope(String),
     PickerLevel(String),
     ClearPickerQuery,
@@ -220,6 +222,7 @@ pub struct ModelChoice {
     pub reasoning: bool,
     pub vision: bool,
     pub thinking_levels: Vec<String>,
+    search: String,
 }
 
 pub const THINKING_LADDER: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -229,29 +232,40 @@ impl ModelChoice {
         format!("{}/{}", self.provider, self.id)
     }
 
+    pub fn has_selector(&self, selector: &str) -> bool {
+        selector
+            .strip_prefix(&self.provider)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(self.id.as_str())
+    }
+
     pub fn is_free(&self) -> bool {
         self.cost.input <= 0.0 && self.cost.output <= 0.0
     }
 }
 
-impl From<&ModelInfo> for ModelChoice {
-    fn from(model: &ModelInfo) -> Self {
+impl From<ModelInfo> for ModelChoice {
+    fn from(model: ModelInfo) -> Self {
         let reasoning = model.reasoning
             || model
                 .thinking_level_map
                 .values()
                 .any(|entry| entry.is_some());
         let thinking_levels = offered_thinking_levels(&model.thinking_level_map, reasoning);
+        let name = model.name.unwrap_or_else(|| model.id.clone());
+        let search = format!(
+            "{}/{} {name} {}",
+            model.provider,
+            model.id,
+            provider_label(&model.provider)
+        )
+        .to_lowercase();
         ModelChoice {
-            provider: model.provider.clone(),
-            id: model.id.clone(),
-            name: model.name.clone().unwrap_or_else(|| model.id.clone()),
-            cost: ModelCost {
-                input: model.cost.input,
-                output: model.cost.output,
-                cache_read: model.cost.cache_read,
-                cache_write: model.cost.cache_write,
-            },
+            provider: model.provider,
+            id: model.id,
+            name,
+            search,
+            cost: model.cost,
             context_window: model.context_window,
             max_tokens: model.max_tokens,
             reasoning,
@@ -284,22 +298,39 @@ fn offered_thinking_levels(map: &BTreeMap<String, Option<String>>, reasoning: bo
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum CatalogStatus {
+    Loading,
+    Ready,
+    Error(String),
+}
+
+impl CatalogStatus {
+    pub fn message(&self) -> Option<&str> {
+        match self {
+            Self::Loading => Some("Loading models…"),
+            Self::Ready => None,
+            Self::Error(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelPickerState {
     pub scope: String,
     pub query: String,
     pub selected: Option<String>,
     pub pending_level: Option<String>,
-    pub loading: bool,
+    pub status: CatalogStatus,
 }
 
 impl ModelPickerState {
-    pub fn new(selected: Option<String>, loading: bool) -> Self {
+    pub fn new(selected: Option<String>, query: &str) -> Self {
         Self {
             scope: "all".to_string(),
-            query: String::new(),
+            query: query.to_owned(),
             selected,
             pending_level: None,
-            loading,
+            status: CatalogStatus::Loading,
         }
     }
 
@@ -310,25 +341,24 @@ impl ModelPickerState {
         }
     }
 
-    pub fn matches(&self, model: &ModelChoice) -> bool {
-        if !self.scope_matches(model) {
-            return false;
+    pub(crate) fn matches(&self, model: &ModelChoice, query: &str) -> bool {
+        self.scope_matches(model)
+            && query
+                .split_whitespace()
+                .all(|word| model.search.contains(word))
+    }
+
+    pub(crate) fn select(&mut self, selector: Option<String>) {
+        if self.selected != selector {
+            self.selected = selector;
+            self.pending_level = None;
         }
-        let query = self.query.trim().to_lowercase();
-        if query.is_empty() {
-            return true;
-        }
-        model.name.to_lowercase().contains(&query)
-            || model.id.to_lowercase().contains(&query)
-            || model.selector().to_lowercase().contains(&query)
-            || provider_label(&model.provider)
-                .to_lowercase()
-                .contains(&query)
     }
 }
 
 pub fn provider_label(provider: &str) -> String {
     match provider {
+        "openai" => "OpenAI".to_string(),
         "openrouter" => "OpenRouter".to_string(),
         "openai-codex" => "OpenAI Codex".to_string(),
         "anthropic" => "Anthropic".to_string(),
@@ -580,25 +610,26 @@ impl App {
     pub fn model_by_selector(&self, selector: &str) -> Option<&ModelChoice> {
         self.models
             .iter()
-            .find(|model| model.selector() == selector)
+            .find(|model| model.has_selector(selector))
     }
 
     pub fn visible_models(&self) -> Vec<usize> {
         let Some(Overlay::Model(picker)) = self.overlay.as_ref() else {
             return Vec::new();
         };
+        let query = picker.query.to_lowercase();
         let mut visible: Vec<usize> = self
             .models
             .iter()
             .enumerate()
-            .filter(|(_, model)| picker.matches(model))
+            .filter(|(_, model)| picker.matches(model, &query))
             .map(|(index, _)| index)
             .collect();
         if picker.query.trim().is_empty() && picker.scope == "all" {
             if let Some(current) = self.current_selector() {
                 if let Some(position) = visible
                     .iter()
-                    .position(|&index| self.models[index].selector() == current)
+                    .position(|&index| self.models[index].has_selector(&current))
                 {
                     let index = visible.remove(position);
                     visible.insert(0, index);
@@ -622,14 +653,11 @@ impl App {
             .and_then(|selected| {
                 visible
                     .iter()
-                    .position(|&index| self.models[index].selector() == selected)
+                    .position(|&index| self.models[index].has_selector(selected))
             })
-            .unwrap_or(0) as isize;
-        let next = (current + delta).clamp(0, visible.len() as isize - 1) as usize;
-        let selector = self.models[visible[next]].selector();
-        if picker.selected.as_deref() != Some(selector.as_str()) {
-            picker.selected = Some(selector);
-        }
+            .unwrap_or(0);
+        let next = current.saturating_add_signed(delta).min(visible.len() - 1);
+        picker.select(Some(self.models[visible[next]].selector()));
         self.dirty = true;
     }
 
@@ -641,10 +669,10 @@ impl App {
         let still_visible = picker.selected.as_deref().is_some_and(|selected| {
             visible
                 .iter()
-                .any(|&index| self.models[index].selector() == selected)
+                .any(|&index| self.models[index].has_selector(selected))
         });
         if !still_visible {
-            picker.selected = visible.first().map(|&index| self.models[index].selector());
+            picker.select(visible.first().map(|&index| self.models[index].selector()));
         }
     }
 

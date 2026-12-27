@@ -14,6 +14,8 @@ curl -fsSL https://stencil.so/tern.sh | sh
 cargo install --git https://github.com/gildrb/tern-eukhe --locked
 ```
 
+Prebuilt [releases](https://github.com/gildrb/tern-eukhe/releases) include `SHA256SUMS` for Linux and macOS on x64 and arm64.
+
 For a local checkout, `cargo install --path . --locked` builds the same binary. `EUKHE_BIN` selects the backend if `eukhe` is not on `PATH`.
 
 ## Use
@@ -75,7 +77,9 @@ In the usage panel, `r` refreshes session stats.
 
 ## Slash commands
 
-`/model` selects the model and reasoning level. `/usage` shows token counts, cache use and cost. `/context` shows the remaining window and workspace. `/compact` asks Eukhe to compact the conversation.
+`Ctrl+P` or a click on the model name opens the picker. Search by model, provider or both, in any order: `/model codex astra` starts with that filter. Select a row, adjust reasoning effort, then choose **Use model** or press `Enter`. A phone tap uses the row immediately. `Ctrl+R` reloads the catalog.
+
+`/usage` shows token counts, cache use and cost. `/context` shows the remaining window and workspace. `/compact` asks Eukhe to compact the conversation.
 
 `/clear` clears only the display. `/new` starts a new session. `/help` lists the controls and `/quit` exits. Eukhe also supplies commands from skills and prompt templates.
 

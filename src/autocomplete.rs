@@ -53,7 +53,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "model",
         description: "Choose a model",
-        argument: None,
+        argument: Some("[search]"),
         aliases: &["models"],
     },
     CommandSpec {

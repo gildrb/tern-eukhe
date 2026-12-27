@@ -9,8 +9,8 @@ use tern_sdk::{wire::kind, Capabilities};
 use crate::autocomplete::{CompletionKind, COMMANDS};
 use crate::mobile;
 use crate::model::{
-    provider_label, thinking_label, App, Attachment, Block, Entry, ModelChoice, ModelPickerState,
-    Msg, Overlay, Tool, ToolPhase,
+    provider_label, thinking_label, App, Attachment, Block, CatalogStatus, Entry, ModelChoice,
+    ModelPickerState, Msg, Overlay, Tool, ToolPhase,
 };
 use crate::protocol::{DiffFile, ToolDetails};
 
@@ -1024,17 +1024,22 @@ fn chip_caption(text: &str) -> String {
     }
 }
 
-fn model_chip(app: &App) -> Node<Msg> {
+fn model_chip(app: &App, caps: &Capabilities) -> Node<Msg> {
     let mut chip = ui::row()
         .key("model")
         .role("omp.composer.model")
         .prop("composerPart", "model")
         .align(Align::Center)
         .gap(Gap::Xs)
-        .title("Switch model  ⌥P")
+        .title(format!("{} | Search models  Ctrl+P", model_summary(app)))
         .on_click(Msg::OpenModel);
     if !app.model.is_empty() {
-        chip = chip.child(ui::text(app.model.clone()).key("name").prop("wrap", "none"));
+        let label = if mobile::compact(caps) {
+            app.model.clone()
+        } else {
+            model_summary(app)
+        };
+        chip = chip.child(ui::text(label).key("name").prop("wrap", "none"));
     }
     chip.child(ui::icon("chev").key("chev")).into()
 }
@@ -1095,7 +1100,7 @@ fn composer_bar(app: &App, caps: &Capabilities, can_submit: bool) -> Node<Msg> {
         .prop("responsive", true)
         .align(Align::Center)
         .gap(Gap::Sm)
-        .child(model_chip(app));
+        .child(model_chip(app, caps));
     if !app.thinking.is_empty() {
         bar = bar.child(effort_chip(app, caps));
     }
@@ -1321,7 +1326,7 @@ fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> No
                 .is_some_and(|current| ids.first() == Some(current))
             && ids.len() > 1;
         if leading_current {
-            order.push(json!({"group": "recent", "label": "Recent", "count": 1}));
+            order.push(json!({"group": "current", "label": "Current", "count": 1}));
             order.push(json!(ids[0]));
             order.push(json!({"group": "rest", "label": group_label, "count": ids.len() - 1}));
             for id in &ids[1..] {
@@ -1361,17 +1366,29 @@ fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> No
         .into_iter()
         .filter(|current| ids.contains(current))
         .collect();
+    let primary = match picker.status {
+        CatalogStatus::Error(_) => {
+            json!({"id":"retry", "label":"Retry", "keys":["ctrl+r"], "primary":true})
+        }
+        _ => json!({
+            "id":"use", "label":"Use model", "keys":["enter"], "primary":true,
+            "disabled":selected.is_none(),
+        }),
+    };
     let mut node = ui::picker()
         .key("model-picker")
         .prop("icon", "cpu")
         .prop("noun", "models")
-        .prop("size", "md")
+        .prop("title", "Model")
         .prop("layout", "rows")
-        .prop("anchor", "composer")
-        .prop("search", "list")
-        .prop("density", "snug")
-        .prop("scopeStyle", "rail")
-        .placeholder("Search models…")
+        .placeholder("Search models and providers")
+        .prop(
+            "actions",
+            json!([
+                {"id":"close", "label":"Cancel", "keys":["esc"]},
+                primary
+            ]),
+        )
         .prop("query", &picker.query)
         .cursor(picker.query.encode_utf16().count())
         .prop("scopes", scopes)
@@ -1388,21 +1405,9 @@ fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> No
         .prop("order", order)
         .current(current_ids)
         .total(app.models.len() as u64)
-        .empty(if picker.loading && app.models.is_empty() {
-            "Loading models…"
-        } else if query.is_empty() {
-            "No models available"
-        } else {
-            "No matching models"
-        })
-        .prop(
-            "state",
-            if picker.loading && app.models.is_empty() {
-                "loading"
-            } else {
-                "ready"
-            },
-        )
+        .empty("No matching models")
+        .on_action("use", Msg::ConfirmModel)
+        .on_action("retry", Msg::RetryModels)
         .on_select(|item| Msg::PickerSelect(item.to_string()))
         .on_activate(|item| Msg::PickerActivate(item.to_string()))
         .on_action("close", Msg::CloseOverlay)
@@ -1427,8 +1432,18 @@ fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> No
                     .to_string(),
             )
         });
+    node = match &picker.status {
+        CatalogStatus::Loading => node.prop("state", "loading"),
+        CatalogStatus::Ready => node.prop("state", "ready"),
+        CatalogStatus::Error(message) => node.prop("state", "error").prop("message", message),
+    };
     if let Some(selected) = selected {
+        if let Some(model) = app.model_by_selector(&selected) {
+            node = node.child(model_preview(app, model));
+        }
         node = node.selected(selected);
+    } else {
+        node = node.prop("preview", "none");
     }
     if let Some(level) = picker_level_json(app, picker) {
         node = node.prop("level", level);
@@ -1436,15 +1451,52 @@ fn model_picker(app: &App, picker: &ModelPickerState, caps: &Capabilities) -> No
     node.into()
 }
 
+fn model_preview(app: &App, model: &ModelChoice) -> Node<Msg> {
+    let mut facts = ui::kv()
+        .key("model-details")
+        .item("Provider", provider_label(&model.provider))
+        .item(
+            "Input",
+            if model.vision {
+                "Text and images"
+            } else {
+                "Text"
+            },
+        );
+    if model.context_window > 0 {
+        let remaining = model.context_window.saturating_sub(app.context_tokens);
+        facts = facts.item(
+            "Context left",
+            format!(
+                "{} of {}",
+                group_thousands(remaining),
+                group_thousands(model.context_window)
+            ),
+        );
+    }
+    if model.max_tokens > 0 {
+        facts = facts.item("Max output", group_thousands(model.max_tokens));
+    }
+    if !model.is_free() {
+        facts = facts.item(
+            "Base input / output",
+            format!("{} per 1M", picker_price(model)),
+        );
+    }
+    if model.cost.cache_read > 0.0 {
+        facts = facts.item(
+            "Cached input",
+            format!("${} per 1M", format_cost_leg(model.cost.cache_read)),
+        );
+    }
+    facts.into()
+}
+
 fn model_list(app: &App, picker: &ModelPickerState, visible: &[usize]) -> Node<Msg> {
     let mut list = ui::list()
         .key("models")
         .max_lines(12u32)
-        .empty(if picker.loading {
-            "Loading models…"
-        } else {
-            "No matching models"
-        });
+        .empty(picker.status.message().unwrap_or("No matching models"));
     for &index in visible {
         let model = &app.models[index];
         let selector = model.selector();
@@ -1842,7 +1894,7 @@ fn help_overlay() -> Node<Msg> {
         .gap(Gap::Sm)
         .child(
             ui::text(
-                "Enter send | Shift+Enter newline | Tab complete | Ctrl+C abort | Ctrl+D quit",
+                "Enter send | Shift+Enter newline | Tab complete | Ctrl+P models | Ctrl+C abort | Ctrl+D quit",
             )
             .tone(Tone::Muted),
         )
