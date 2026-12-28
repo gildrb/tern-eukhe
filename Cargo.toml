@@ -1,6 +1,6 @@
 [package]
 name = "eukhe-tern"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 rust-version = "1.88"
 description = "A native Tern interface for Eukhe with an editable composer, image previews and live tool results."
