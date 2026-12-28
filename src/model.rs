@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::autocomplete::CompletionState;
+use crate::autocomplete::{self, CompletionKind, CompletionState};
 use crate::editor::Draft;
 use crate::media::Image;
 use crate::protocol::{
@@ -505,6 +505,16 @@ pub struct SavedDraft {
     browsing: Option<(usize, Draft)>,
 }
 
+pub(crate) enum FileSearch {
+    Local(OnceCell<Vec<String>>),
+    Deferred,
+    Query {
+        prefix: String,
+        end: usize,
+        pending: bool,
+    },
+}
+
 pub struct App {
     pub entries: Vec<Entry>,
     #[cfg(feature = "tern")]
@@ -550,7 +560,7 @@ pub struct App {
     pub completion: Option<CompletionState>,
     pub models: Vec<ModelChoice>,
     pub commands: Vec<CommandInfo>,
-    pub(crate) files: OnceCell<Vec<String>>,
+    pub(crate) files: FileSearch,
     pub attachments: Vec<Attachment>,
     pub quit: bool,
     pub dirty: bool,
@@ -605,7 +615,7 @@ impl App {
             completion: None,
             models: Vec::new(),
             commands: Vec::new(),
-            files: OnceCell::new(),
+            files: FileSearch::Local(OnceCell::new()),
             attachments: Vec::new(),
             quit: false,
             dirty: true,
@@ -614,13 +624,59 @@ impl App {
         }
     }
 
+    pub fn defer_file_search(&mut self) {
+        self.files = FileSearch::Deferred;
+    }
+
+    pub fn pending_file_query(&self) -> Option<&str> {
+        let FileSearch::Query {
+            prefix,
+            end,
+            pending: true,
+        } = &self.files
+        else {
+            return None;
+        };
+        if self.overlay.is_some() || *end != self.draft.cursor() {
+            return None;
+        }
+        let (CompletionKind::File, query) = autocomplete::token(self.draft.split_at_cursor().0)?
+        else {
+            return None;
+        };
+        (query == prefix).then_some(query)
+    }
+
+    pub fn complete_files(&mut self, query: &str, files: impl IntoIterator<Item = String>) {
+        if self.pending_file_query() != Some(query) {
+            return;
+        }
+        self.dismiss_completion();
+        self.completion = CompletionState::from_files(query, self.draft.cursor(), files);
+        self.dirty = true;
+    }
+
+    pub(crate) fn dismiss_completion(&mut self) {
+        if let FileSearch::Query { pending, .. } = &mut self.files {
+            *pending = false;
+        }
+        self.completion = None;
+    }
+
+    pub(crate) fn clear_completion(&mut self) {
+        if let FileSearch::Query { .. } = self.files {
+            self.files = FileSearch::Deferred;
+        }
+        self.completion = None;
+    }
+
     pub fn sending(&self) -> bool {
         self.pending.is_some()
     }
 
     pub fn suspend_draft(&mut self) -> SavedDraft {
         self.overlay = None;
-        self.completion = None;
+        self.clear_completion();
         self.note = None;
         self.dirty = true;
         let depth = std::mem::take(&mut self.history_pos);
@@ -642,6 +698,8 @@ impl App {
             .as_ref()
             .map_or(0, |(index, _)| self.history.len().saturating_sub(*index));
         self.browsing = saved.browsing.map(|(_, draft)| draft);
+        self.clear_completion();
+        crate::app::refresh_completion(self);
         self.dirty = true;
     }
 
@@ -906,10 +964,12 @@ impl App {
         }
         self.ready = false;
         self.overlay = None;
-        self.completion = None;
+        self.clear_completion();
         self.note = None;
         self.pending_notice = Some(format!("Moved to {cwd}"));
-        self.files.take();
+        if let FileSearch::Local(files) = &mut self.files {
+            files.take();
+        }
         self.cwd = cwd;
         self.dirty = true;
     }

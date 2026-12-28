@@ -5,10 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::media::{Image, MAX_IMAGE_BYTES};
 
-use crate::autocomplete;
+use crate::autocomplete::{self, CompletionKind};
 use crate::model::{
-    blocks_of, pending_tools, App, Attachment, CatalogStatus, Entry, ModelChoice, ModelPickerState,
-    Msg, Overlay, Submission, Tool, ToolPhase,
+    blocks_of, pending_tools, App, Attachment, CatalogStatus, Entry, FileSearch, ModelChoice,
+    ModelPickerState, Msg, Overlay, Submission, Tool, ToolPhase,
 };
 use crate::paste;
 use crate::protocol::{
@@ -108,7 +108,7 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
                     } else if data.get("cancelled").and_then(Value::as_bool) != Some(true) {
                         app.reset_session();
                         app.note = None;
-                        app.completion = None;
+                        app.clear_completion();
                         if let Err(error) = initial_commands(rpc) {
                             app.set_note(error);
                         }
@@ -613,7 +613,7 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
         cycle_thinking(rpc, app);
         return;
     }
-    if app.completion.is_some() {
+    if app.completion.is_some() || app.pending_file_query().is_some() {
         match key.name {
             "up" => {
                 if let Some(completion) = app.completion.as_mut() {
@@ -634,7 +634,7 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
                 return;
             }
             "escape" => {
-                app.completion = None;
+                app.dismiss_completion();
                 app.dirty = true;
                 return;
             }
@@ -706,32 +706,63 @@ pub fn undo_draft(app: &mut App) {
 
 pub fn refresh_completion(app: &mut App) {
     if app.overlay.is_some() {
-        app.completion = None;
+        app.dismiss_completion();
         return;
     }
+    let Some(token) = autocomplete::token(app.draft.split_at_cursor().0) else {
+        app.dirty |= app.completion.is_some();
+        app.clear_completion();
+        return;
+    };
+    let cursor = app.draft.cursor();
+    let files: &[String] = match (token, &mut app.files) {
+        ((CompletionKind::Command, _), search) => {
+            if let FileSearch::Query { .. } = search {
+                *search = FileSearch::Deferred;
+            }
+            &[]
+        }
+        ((CompletionKind::File, _), FileSearch::Local(files)) => {
+            files.get_or_init(|| autocomplete::load_workspace_files(&app.cwd))
+        }
+        ((CompletionKind::File, query), search) => {
+            if let FileSearch::Query {
+                prefix,
+                end,
+                pending,
+            } = search
+            {
+                if *end == cursor && prefix == query {
+                    return;
+                }
+                query.clone_into(prefix);
+                *end = cursor;
+                *pending = true;
+            } else {
+                *search = FileSearch::Query {
+                    prefix: query.to_owned(),
+                    end: cursor,
+                    pending: true,
+                };
+            }
+            app.completion = None;
+            app.dirty = true;
+            return;
+        }
+    };
     let previous = app
         .completion
         .as_ref()
         .and_then(|state| state.selected_item().map(|item| &item.value));
-    let next = autocomplete::suggestions(
-        app.draft.text(),
-        app.draft.cursor(),
-        &app.commands,
-        if app.draft.text().contains('@') {
-            app.files
-                .get_or_init(|| autocomplete::load_workspace_files(&app.cwd))
-        } else {
-            &[]
-        },
-    )
-    .map(|mut state| {
-        if let Some(previous) = previous {
-            if let Some(index) = state.items.iter().position(|item| &item.value == previous) {
-                state.selected = index;
+    let next =
+        autocomplete::suggestions_for(token, cursor, &app.commands, files).map(|mut state| {
+            if let Some(previous) = previous {
+                if let Some(index) = state.items.iter().position(|item| &item.value == previous) {
+                    state.selected = index;
+                }
             }
-        }
-        state
-    });
+            state
+        });
     if next != app.completion {
         app.completion = next;
         app.dirty = true;
@@ -975,7 +1006,7 @@ fn stop_turn(rpc: &mut Rpc, app: &mut App) {
 }
 
 fn open_models(rpc: &mut Rpc, app: &mut App, query: &str) {
-    app.completion = None;
+    app.dismiss_completion();
     app.overlay = Some(Overlay::Model(ModelPickerState::new(
         app.current_selector(),
         query,
@@ -1005,14 +1036,14 @@ fn request_models(rpc: &mut Rpc, app: &mut App) {
 }
 
 fn open_usage(rpc: &mut Rpc, app: &mut App) {
-    app.completion = None;
+    app.dismiss_completion();
     app.overlay = Some(Overlay::Usage);
     send(rpc, app, "get_session_stats", Map::new());
     app.dirty = true;
 }
 
 fn open_context(rpc: &mut Rpc, app: &mut App) {
-    app.completion = None;
+    app.dismiss_completion();
     app.overlay = Some(Overlay::Context);
     send(rpc, app, "get_session_stats", Map::new());
     app.dirty = true;
@@ -1186,7 +1217,7 @@ fn submit(rpc: &mut Rpc, app: &mut App) {
         return;
     }
     app.note = None;
-    app.completion = None;
+    app.clear_completion();
     app.dirty = true;
     let draft = mem::take(&mut app.draft);
     let text = draft.text();
@@ -1358,6 +1389,112 @@ mod tests {
         };
         apply_frame(rpc, app, frame, 0);
         Ok(())
+    }
+
+    fn press(rpc: &mut Rpc, app: &mut App, name: &str, ctrl: bool) {
+        handle_key(
+            rpc,
+            app,
+            &Key {
+                name,
+                ctrl,
+                ..Key::default()
+            },
+        );
+    }
+
+    #[test]
+    fn deferred_files_replace_only_the_unicode_prefix_in_host_order() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.defer_file_search();
+        paste_text(&mut app, "東 𐐀 @éc尾".into());
+        press(&mut rpc, &mut app, "left", false);
+        assert_eq!(app.pending_file_query(), Some("éc"));
+        app.complete_files("éc尾", ["stale".into()]);
+        assert!(app.completion.is_none());
+        app.complete_files("éc", ["src/École.rs".into(), "éc.txt".into()]);
+        assert_eq!(app.pending_file_query(), None);
+        app.complete_files("éc", ["duplicate".into()]);
+        refresh_completion(&mut app);
+        let state = app.completion.as_ref().ok_or("missing files")?;
+        assert_eq!((state.start, state.end), (4, 7));
+        assert_eq!(state.items[0].value, "src/École.rs");
+        press(&mut rpc, &mut app, "tab", false);
+        assert_eq!(app.draft.split_at_cursor(), ("東 𐐀 @src/École.rs ", "尾"));
+        press(&mut rpc, &mut app, "z", true);
+        assert_eq!(app.pending_file_query(), Some("éc"));
+        app.complete_files("éc", ["first".into(), "second".into()]);
+        press(&mut rpc, &mut app, "down", false);
+        press(&mut rpc, &mut app, "enter", false);
+        assert_eq!(app.draft.text(), "東 𐐀 @second 尾");
+        assert!(!app.sending());
+        Ok(())
+    }
+
+    #[test]
+    fn awaiting_files_owns_navigation_and_escape_without_stopping_a_turn() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.defer_file_search();
+        app.history.push("previous".into());
+        app.streaming = true;
+        paste_text(&mut app, "read @".into());
+        for key in ["up", "down", "tab", "enter"] {
+            press(&mut rpc, &mut app, key, false);
+            assert_eq!(app.draft.text(), "read @");
+            assert_eq!(app.pending_file_query(), Some(""));
+            assert!(!app.sending());
+        }
+        press(&mut rpc, &mut app, "escape", false);
+        assert!(app.note.is_none());
+        refresh_completion(&mut app);
+        assert_eq!(app.pending_file_query(), None);
+        app.complete_files("", ["late".into()]);
+        assert!(app.completion.is_none());
+        assert_eq!(app.draft.text(), "read @");
+        paste_text(&mut app, "absent".into());
+        app.complete_files("absent", []);
+        assert_eq!(app.pending_file_query(), None);
+        assert!(app.completion.is_none());
+        press(&mut rpc, &mut app, "enter", false);
+        assert_eq!(next_command(&rpc)?["message"], "read @absent");
+        Ok(())
+    }
+
+    #[test]
+    fn file_requests_follow_restored_drafts_but_not_overlays() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        app.defer_file_search();
+        paste_text(&mut app, "@src".into());
+        let saved = app.suspend_draft();
+        assert_eq!(app.pending_file_query(), None);
+        paste_text(&mut app, "@other".into());
+        app.restore_draft(saved);
+        assert_eq!(app.pending_file_query(), Some("src"));
+        press(&mut rpc, &mut app, "a", true);
+        assert_eq!(app.pending_file_query(), None);
+        press(&mut rpc, &mut app, "e", true);
+        assert_eq!(app.pending_file_query(), Some("src"));
+        press(&mut rpc, &mut app, "g", true);
+        assert_eq!(app.pending_file_query(), None);
+        press(&mut rpc, &mut app, "escape", false);
+        app.complete_files("src", ["stale".into()]);
+        assert!(app.completion.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_at_signs_never_load_workspace_files() {
+        for text in ["name@domain", "@name@domain", "see @old done", "x@y /mo"] {
+            let mut app = App::new(".".into());
+            paste_text(&mut app, text.into());
+            assert!(matches!(&app.files, FileSearch::Local(files) if files.get().is_none()));
+            app.defer_file_search();
+            refresh_completion(&mut app);
+            assert_eq!(app.pending_file_query(), None);
+        }
     }
 
     #[test]

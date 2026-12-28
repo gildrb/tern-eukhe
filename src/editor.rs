@@ -42,6 +42,10 @@ impl Draft {
         &self.text
     }
 
+    pub fn split_at_cursor(&self) -> (&str, &str) {
+        self.text.split_at(self.cursor.bytes)
+    }
+
     pub fn into_text(self) -> String {
         self.text
     }
@@ -363,6 +367,7 @@ mod tests {
         let mut draft = Draft::new();
         assert!(draft.apply_native_edit(0, 0, "a𐐀b", 3, 0));
         assert_eq!((draft.cursor(), draft.cursor_utf16()), (2, 3));
+        assert_eq!(draft.split_at_cursor(), ("a𐐀", "b"));
         assert!(draft.apply_native_edit(1, 3, "界é", 2, 4));
         assert_eq!((draft.text(), draft.cursor()), ("a界éb", 2));
         assert!(draft.apply_native_edit(1, 3, "𐐀", 4, 4));

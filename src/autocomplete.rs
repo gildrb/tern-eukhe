@@ -29,6 +29,28 @@ pub struct CompletionState {
 }
 
 impl CompletionState {
+    fn new(query: &str, cursor: usize, items: Vec<CompletionItem>) -> Option<Self> {
+        (!items.is_empty()).then(|| Self {
+            prefix: query.to_owned(),
+            start: cursor - query.chars().count() - 1,
+            end: cursor,
+            items,
+            selected: 0,
+        })
+    }
+
+    pub(crate) fn from_files(
+        query: &str,
+        cursor: usize,
+        files: impl IntoIterator<Item = String>,
+    ) -> Option<Self> {
+        let items = files
+            .into_iter()
+            .map(|name| Source::File.item(name))
+            .collect();
+        Self::new(query, cursor, items)
+    }
+
     pub fn selected_item(&self) -> Option<&CompletionItem> {
         self.items.get(self.selected)
     }
@@ -168,25 +190,34 @@ pub fn suggestions(
 ) -> Option<CompletionState> {
     let mut chars = text.char_indices();
     chars.nth(cursor.checked_sub(1)?)?;
-    let token = text[..chars.offset()].rsplit(char::is_whitespace).next()?;
-    let (query, items) = match token.as_bytes().first()? {
-        b'/' if !token[1..].contains('/') => {
-            let query = &token[1..];
-            (query, command_items(query, dynamic_commands)?)
-        }
-        b'@' if !token[1..].contains('@') => {
-            let query = &token[1..];
-            (query, file_items(query, files))
-        }
-        _ => return None,
+    suggestions_for(
+        token(&text[..chars.offset()])?,
+        cursor,
+        dynamic_commands,
+        files,
+    )
+}
+
+pub(crate) fn token(before: &str) -> Option<(CompletionKind, &str)> {
+    let token = before.rsplit(char::is_whitespace).next()?;
+    match token.as_bytes().first()? {
+        b'/' if !token[1..].contains('/') => Some((CompletionKind::Command, &token[1..])),
+        b'@' if !token[1..].contains('@') => Some((CompletionKind::File, &token[1..])),
+        _ => None,
+    }
+}
+
+pub(crate) fn suggestions_for(
+    (kind, query): (CompletionKind, &str),
+    cursor: usize,
+    dynamic_commands: &[CommandInfo],
+    files: &[String],
+) -> Option<CompletionState> {
+    let items = match kind {
+        CompletionKind::Command => command_items(query, dynamic_commands)?,
+        CompletionKind::File => file_items(query, files),
     };
-    (!items.is_empty()).then(|| CompletionState {
-        prefix: query.to_owned(),
-        start: cursor - token.chars().count(),
-        end: cursor,
-        items,
-        selected: 0,
-    })
+    CompletionState::new(query, cursor, items)
 }
 
 enum Source<'a> {
@@ -197,7 +228,7 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
-    fn item(self, name: &str) -> CompletionItem {
+    fn item(self, name: String) -> CompletionItem {
         let (kind, marker, detail) = match self {
             Self::Command(command) => {
                 let detail = match command.argument {
@@ -222,10 +253,10 @@ impl Source<'_> {
             Self::File => (CompletionKind::File, '@', "file".to_owned()),
         };
         CompletionItem {
-            value: name.to_owned(),
-            label: name.to_owned(),
+            label: name.clone(),
             detail,
             insert: format!("{marker}{name} "),
+            value: name,
             kind,
         }
     }
@@ -361,7 +392,7 @@ impl<'a> Ranked<'a> {
     fn items(self) -> Vec<CompletionItem> {
         self.matches
             .into_iter()
-            .map(|m| m.source.item(m.name))
+            .map(|m| m.source.item(m.name.to_owned()))
             .collect()
     }
 }
