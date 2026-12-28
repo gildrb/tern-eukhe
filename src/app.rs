@@ -8,7 +8,7 @@ use crate::media::{Image, MAX_IMAGE_BYTES};
 use crate::autocomplete::{self, CompletionKind};
 use crate::model::{
     blocks_of, pending_tools, App, Attachment, CatalogStatus, Entry, FileSearch, ModelChoice,
-    ModelPickerState, Msg, Overlay, Submission, Tool, ToolPhase,
+    ModelPickerState, Msg, Overlay, PromptDraft, Submission, Tool, ToolPhase,
 };
 use crate::paste;
 use crate::protocol::{
@@ -16,6 +16,8 @@ use crate::protocol::{
     SessionState, SessionStats, ToolOutput,
 };
 use crate::rpc::{PickerRequest, Rpc};
+
+const FOLLOW_UP_SENT: &str = "Follow-up sent";
 
 pub fn initial_commands(rpc: &mut Rpc) -> Result<(), String> {
     rpc.history_request = Some(rpc.request("get_messages", Map::<String, Value>::new())?);
@@ -79,7 +81,7 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
                         .pending
                         .take_if(|pending| Some(&pending.id) == id.as_ref())
                     {
-                        settle_submission(app, sent, success, error);
+                        settle_submission(rpc, app, sent, success, error);
                     }
                     return;
                 }
@@ -176,6 +178,7 @@ pub fn apply_frame(rpc: &mut Rpc, app: &mut App, frame: Frame, now_ms: u64) {
         }
         Frame::AgentEnd => {
             app.streaming = false;
+            clear_follow_up_notice(app);
             for entry in app
                 .entries
                 .iter_mut()
@@ -323,6 +326,12 @@ fn ensure_pending_tools(app: &mut App, message: &AgentMessage) {
     }
 }
 
+fn clear_follow_up_notice(app: &mut App) {
+    if app.note.as_deref() == Some(FOLLOW_UP_SENT) {
+        app.note = None;
+    }
+}
+
 fn apply_message_start(app: &mut App, message: &AgentMessage, now_ms: u64) {
     match message.role.as_str() {
         "assistant" => app.replace_streaming(
@@ -331,7 +340,10 @@ fn apply_message_start(app: &mut App, message: &AgentMessage, now_ms: u64) {
             None,
             now_ms,
         ),
-        "user" => app.push_entry(Entry::user(message.text())),
+        "user" => {
+            clear_follow_up_notice(app);
+            app.push_entry(Entry::user(message.text()));
+        }
         _ => {}
     }
 }
@@ -539,7 +551,11 @@ pub fn attach_images(app: &mut App, images: Vec<Image>) -> Result<(), String> {
     if app.overlay.is_some() {
         return Err("Close the panel before attaching an image".into());
     }
-    let pending = app.pending.iter().flat_map(|sent| &sent.attachments);
+    let pending = app
+        .pending
+        .iter()
+        .flat_map(|sent| std::iter::once(&sent.current).chain(&sent.waiting))
+        .flat_map(|prompt| &prompt.attachments);
     let current = app
         .attachments
         .iter()
@@ -672,7 +688,7 @@ pub fn handle_key(rpc: &mut Rpc, app: &mut App, key: &Key<'_>) {
             navigate_history(app, false);
             return;
         }
-        "escape" if app.streaming => stop_turn(rpc, app),
+        "escape" if app.streaming || app.sending() => stop_turn(rpc, app),
         "escape" => {
             app.draft.clear();
             app.note = None;
@@ -792,7 +808,7 @@ fn item_index(item_id: &str) -> Option<usize> {
 fn handle_ctrl(rpc: &mut Rpc, app: &mut App, name: &str) {
     match name {
         "c" => {
-            if app.streaming {
+            if app.streaming || app.sending() {
                 stop_turn(rpc, app);
             } else {
                 app.quit = true;
@@ -999,6 +1015,10 @@ pub fn handle_msg<'a>(rpc: &mut Rpc, app: &'a mut App, msg: Msg) -> Option<&'a A
 }
 
 fn stop_turn(rpc: &mut Rpc, app: &mut App) {
+    if let Some(sent) = &mut app.pending {
+        let waiting = mem::take(&mut sent.waiting);
+        restore_unsent(app, waiting.into_iter());
+    }
     match rpc.send_simple("abort") {
         Ok(()) => app.set_note("Stopping".into()),
         Err(error) => app.set_note(error),
@@ -1209,7 +1229,7 @@ fn submit(rpc: &mut Rpc, app: &mut App) {
     if app.draft.text().trim().is_empty() && app.attachments.is_empty() {
         return;
     }
-    if app.pasting || app.sending() || !rpc.history_loaded() {
+    if app.pasting || app.command_in_transfer() || !rpc.history_loaded() {
         app.set_note("Wait for the current transfer before sending".into());
         return;
     }
@@ -1227,28 +1247,36 @@ fn submit(rpc: &mut Rpc, app: &mut App) {
             return;
         }
     }
-    let with_attachments = !text.starts_with('/');
-    let attachments = if with_attachments {
-        app.attachments.as_slice()
+    let attachments = if text.starts_with('/') {
+        Vec::new()
     } else {
-        &[]
+        mem::take(&mut app.attachments)
     };
-    let command = PromptCommand::new(text, attachments, app.streaming);
+    let input = PromptDraft { draft, attachments };
+    if let Some(sent) = &mut app.pending {
+        sent.waiting.push_back(input);
+    } else {
+        send_prompt(rpc, app, input, std::collections::VecDeque::new());
+    }
+}
+
+fn send_prompt(
+    rpc: &mut Rpc,
+    app: &mut App,
+    current: PromptDraft,
+    waiting: std::collections::VecDeque<PromptDraft>,
+) {
+    let command = PromptCommand::new(current.draft.text(), &current.attachments);
     match rpc.request("prompt", command) {
         Ok(id) => {
-            let attachments = if with_attachments {
-                mem::take(&mut app.attachments)
-            } else {
-                Vec::new()
-            };
             app.pending = Some(Submission {
                 id,
-                draft,
-                attachments,
-            });
+                current,
+                waiting,
+            })
         }
         Err(error) => {
-            app.draft = draft;
+            restore_unsent(app, std::iter::once(current).chain(waiting));
             app.set_note(error);
         }
     }
@@ -1271,23 +1299,49 @@ fn remember(app: &mut App, text: String) {
     app.history_pos = 0;
 }
 
-fn settle_submission(app: &mut App, mut sent: Submission, success: bool, error: Option<String>) {
-    if success {
-        remember(app, sent.draft.into_text());
-    } else {
-        if !app.draft.is_empty() {
-            sent.draft.move_to_edge(false);
-            if !sent.draft.is_empty() {
-                sent.draft.insert("\n\n");
-            }
-            sent.draft.insert(app.draft.text());
-        }
-        app.draft = sent.draft;
-        sent.attachments.append(&mut app.attachments);
-        app.attachments = sent.attachments;
+fn settle_submission(
+    rpc: &mut Rpc,
+    app: &mut App,
+    mut sent: Submission,
+    success: bool,
+    error: Option<String>,
+) {
+    app.dirty = true;
+    if !success {
+        restore_unsent(app, std::iter::once(sent.current).chain(sent.waiting));
         app.set_note(error.unwrap_or_else(|| "Prompt rejected".into()));
-        refresh_completion(app);
+        return;
     }
+    if app.streaming && app.note.is_none() && !sent.current.draft.text().starts_with('/') {
+        app.set_note(FOLLOW_UP_SENT.into());
+    }
+    remember(app, sent.current.draft.into_text());
+    if let Some(next) = sent.waiting.pop_front() {
+        send_prompt(rpc, app, next, sent.waiting);
+    }
+}
+
+fn restore_unsent(app: &mut App, mut inputs: impl Iterator<Item = PromptDraft>) {
+    let Some(mut first) = inputs.next() else {
+        return;
+    };
+    let editor = PromptDraft {
+        draft: mem::take(&mut app.draft),
+        attachments: mem::take(&mut app.attachments),
+    };
+    for mut next in inputs.chain(std::iter::once(editor)) {
+        if !next.draft.is_empty() {
+            first.draft.move_to_edge(false);
+            if !first.draft.is_empty() {
+                first.draft.insert("\n\n");
+            }
+            first.draft.insert(next.draft.text());
+        }
+        first.attachments.append(&mut next.attachments);
+    }
+    app.draft = first.draft;
+    app.attachments = first.attachments;
+    refresh_completion(app);
     app.dirty = true;
 }
 
@@ -1709,6 +1763,81 @@ mod tests {
     }
 
     #[test]
+    fn rapid_questions_keep_their_attachments_across_ack_and_start() -> Result<(), String> {
+        for ack_first in [false, true] {
+            let mut rpc = echo_rpc()?;
+            let mut app = App::new(".".into());
+            submit_text(&mut rpc, &mut app, "check focus".into());
+            let first = next_command(&rpc)?;
+            if ack_first {
+                reply(&mut rpc, &mut app, &first, true, Value::Null)?;
+            }
+            app.draft.insert("why?");
+            attach_images(&mut app, vec![image()])?;
+            press(&mut rpc, &mut app, "enter", false);
+            app.draft.insert("not sent");
+            if !ack_first {
+                reply(&mut rpc, &mut app, &first, true, Value::Null)?;
+            }
+            let second = next_command(&rpc)?;
+            assert_eq!(second["type"], "prompt");
+            assert_eq!(second["message"], "why?\n[Image #1, 7x3]");
+            assert_eq!(second["images"][0]["data"], "+/8=");
+            assert_eq!(second["streamingBehavior"], "steer");
+            apply_frame(&mut rpc, &mut app, Frame::AgentStart, 10);
+            reply(&mut rpc, &mut app, &second, true, Value::Null)?;
+            assert_eq!(app.history, ["check focus", "why?"]);
+            assert_eq!(app.draft.text(), "not sent");
+            assert!(!app.sending());
+            assert!(app.streaming);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejection_restores_all_unsent_questions_before_typeahead() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        for text in ["first", "second", "third"] {
+            app.draft.insert(text);
+            app.attachments.push(chip(text));
+            submit(&mut rpc, &mut app);
+        }
+        let first = next_command(&rpc)?;
+        app.draft.insert("editing");
+        app.attachments.push(chip("last"));
+        reply(&mut rpc, &mut app, &first, false, Value::Null)?;
+        assert_eq!(app.draft.text(), "first\n\nsecond\n\nthird\n\nediting");
+        assert_eq!(
+            app.attachments,
+            [chip("first"), chip("second"), chip("third"), chip("last")]
+        );
+        assert!(!app.sending());
+        submit(&mut rpc, &mut app);
+        assert_eq!(
+            next_command(&rpc)?["message"],
+            "first\n\nsecond\n\nthird\n\nediting\nfirst\nsecond\nthird\nlast"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_stop_returns_waiting_input_instead_of_starting_new_work() -> Result<(), String> {
+        let mut rpc = echo_rpc()?;
+        let mut app = App::new(".".into());
+        submit_text(&mut rpc, &mut app, "check crop".into());
+        let first = next_command(&rpc)?;
+        submit_text(&mut rpc, &mut app, "compare".into());
+        press(&mut rpc, &mut app, "escape", false);
+        assert_eq!(next_command(&rpc)?["type"], "abort");
+        reply(&mut rpc, &mut app, &first, true, Value::Null)?;
+        assert_eq!(app.draft.text(), "compare");
+        assert_eq!(app.history, ["check crop"]);
+        assert!(!app.sending());
+        Ok(())
+    }
+
+    #[test]
     fn rejected_prompt_retries_before_typeahead_in_attachment_order() -> Result<(), String> {
         let mut rpc = echo_rpc()?;
         let mut app = App::new(".".into());
@@ -1720,7 +1849,6 @@ mod tests {
         submit(&mut rpc, &mut app);
         let first = next_command(&rpc)?;
         assert_eq!(first["message"], "compare\n[Image #1, 7x3]\nwith\n");
-        assert!(first.get("streamingBehavior").is_none());
         app.draft.insert("contrast");
         navigate_history(&mut app, true);
         attach_images(

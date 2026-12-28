@@ -927,7 +927,7 @@ fn composer_column(app: &App, caps: &Capabilities, phase: mobile::Phase) -> Node
     column = column.child(chips_row(app, caps));
     let props = mobile::editor_props(
         phase,
-        app.pasting || app.sending() || app.overlay.is_some(),
+        app.pasting || app.command_in_transfer() || app.overlay.is_some(),
         app.draft.text(),
         !app.attachments.is_empty(),
     );

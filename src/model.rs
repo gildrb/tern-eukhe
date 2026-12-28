@@ -493,10 +493,15 @@ pub enum Attachment {
     },
 }
 
-pub(crate) struct Submission {
-    pub id: String,
+pub(crate) struct PromptDraft {
     pub draft: Draft,
     pub attachments: Vec<Attachment>,
+}
+
+pub(crate) struct Submission {
+    pub id: String,
+    pub current: PromptDraft,
+    pub waiting: std::collections::VecDeque<PromptDraft>,
 }
 
 pub struct SavedDraft {
@@ -672,6 +677,12 @@ impl App {
 
     pub fn sending(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn command_in_transfer(&self) -> bool {
+        self.pending.as_ref().is_some_and(|sent| {
+            sent.current.draft.text().starts_with('/') || self.draft.text().starts_with('/')
+        })
     }
 
     pub fn suspend_draft(&mut self) -> SavedDraft {

@@ -402,12 +402,12 @@ pub(crate) struct PromptCommand<'a> {
     message: Cow<'a, str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<PromptImage<'a>>,
-    #[serde(rename = "streamingBehavior", skip_serializing_if = "Option::is_none")]
-    streaming_behavior: Option<StreamingBehavior>,
+    #[serde(rename = "streamingBehavior")]
+    streaming_behavior: StreamingBehavior,
 }
 
 impl<'a> PromptCommand<'a> {
-    pub fn new(text: &'a str, attachments: &'a [Attachment], streaming: bool) -> Self {
+    pub fn new(text: &'a str, attachments: &'a [Attachment]) -> Self {
         let mut message = Cow::Borrowed(text);
         let mut images = Vec::new();
         for attachment in attachments {
@@ -437,7 +437,7 @@ impl<'a> PromptCommand<'a> {
         Self {
             message,
             images,
-            streaming_behavior: streaming.then_some(StreamingBehavior::Steer),
+            streaming_behavior: StreamingBehavior::Steer,
         }
     }
 }
