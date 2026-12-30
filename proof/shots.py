@@ -102,7 +102,10 @@ def session(args, responses, device="desktop"):
         workspace.mkdir()
         out = getattr(args, "out", root).resolve()
         out.mkdir(parents=True, exist_ok=True)
-        env = {"HOME": str(root), "PATH": os.environ["PATH"], "SHELL": "/bin/sh", "XDG_RUNTIME_DIR": str(root)}
+        env = {
+            "HOME": str(root), "TMPDIR": str(root), "XDG_RUNTIME_DIR": str(root),
+            "PATH": os.environ["PATH"], "SHELL": "/bin/sh",
+        }
         host = {"cwd": root, "env": env}
         serve = [args.tern, "serve", "--control", "tern.sock", "--out", out]
         with (root / "rpc.jsonl").open("w+b") as trace, subprocess.Popen(
@@ -127,11 +130,14 @@ def session(args, responses, device="desktop"):
                 pane.ctl("run", json.dumps(launch, ensure_ascii=False))
                 pane.wait_rpc("get_messages", "get_state")
                 yield pane, workspace
-                pane.ctl("quit")
-                server.wait(timeout=5)
             finally:
-                if server.poll() is None:
-                    server.kill()
+                try:
+                    if server.poll() is None and (root / "tern.sock").is_socket():
+                        pane.ctl("quit")
+                        server.wait(timeout=5)
+                finally:
+                    if server.poll() is None:
+                        server.kill()
 
 
 def capture(args, device, appearances):
